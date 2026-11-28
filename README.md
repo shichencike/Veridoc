@@ -1,5 +1,7 @@
 # Veridoc（真本文档）
 
+[![CI](https://github.com/shichencike/Veridoc/actions/workflows/ci.yml/badge.svg)](https://github.com/shichencike/Veridoc/actions/workflows/ci.yml)
+
 > 更符合人类的原生调试器，文档更精确。
 
 Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调试器**：
@@ -140,13 +142,25 @@ veridoc> quit                  # 退出
 | `help` | `h` | 命令文档 |
 | `quit` | `q` | 退出 |
 
-## 测试
+## 测试与 CI
 
 ```bash
-./tests/run_tests.sh
+./tests/run_tests.sh              # Linux 端到端测试（23 项）
+./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
 端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择与文档系统（共 23 项）。
+
+GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
+
+| Job | 内容 |
+| --- | --- |
+| `linux-full` | 完整依赖构建 + 23 项端到端测试 |
+| `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
+| `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
+| `pe-dwarf` | MinGW PE 内嵌 DWARF 变量解码与 RVA 归一化 |
+
+构建产物（Linux / Windows 二进制）会作为 Actions artifact 上传，可在工作流页面下载。
 
 ## 作为库使用
 
@@ -192,6 +206,11 @@ src/
         ├── pe_info.c       PE/COFF 符号解析 + ImageBase
         └── dwarf_lines.c   PE 内嵌 DWARF 行号（可选）
 src/var_eval.c             公共层：DWARF 表达式求值 + CFA 解释
+tests/
+├── run_tests.sh           Linux 端到端测试
+├── run_pe_dwarf_test.sh   PE DWARF 变量解码验证
+└── pe_dwarf_harness.c     PE DWARF harness
+.github/workflows/ci.yml     GitHub Actions CI（四平台验证线）
 ```
 
 两套后端实现同一份 `veridoc.h` 接口，公共层无需感知平台差异。

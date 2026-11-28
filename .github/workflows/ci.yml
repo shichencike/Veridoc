@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------
+  # Linux 完整版：DWARF + Capstone + readline，并跑 23 项端到端测试
+  # ---------------------------------------------------------------
+  linux-full:
+    name: Linux 完整版 + 端到端测试
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc libelf-dev libdwarf-dev libcapstone-dev libreadline-dev
+
+      - name: 放宽 ptrace 限制（如允许）
+        run: sudo sysctl -w kernel.yama.ptrace_scope=0 || true
+
+      - name: 运行端到端测试
+        run: bash tests/run_tests.sh
+
+      - name: 上传二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: veridoc-linux-x86_64
+          path: build-cmake/veridoc
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------
+  # Linux 精简版：无 DWARF（Termux 同类路径），验证降级构建和冒烟
+  # ---------------------------------------------------------------
+  linux-minimal:
+    name: Linux 精简版（无 DWARF）
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake gcc libelf-dev libcapstone-dev
+
+      - name: 构建
+        run: |
+          cmake -S . -B build-min -DCMAKE_BUILD_TYPE=Release -DVD_WITH_DWARF=OFF
+          cmake --build build-min -j4
+
+      - name: 冒烟测试（断点 / 启动 / 寄存器）
+        run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=0 || true
+          gcc -g -O0 -o examples/demo examples/demo.c
+          OUT=$(printf 'break factorial\nrun\nregs\nquit\n' | timeout 15 ./build-min/veridoc examples/demo 2>&1)
+          echo "$OUT"
+          echo "$OUT" | grep -q "断点已设置"
+          echo "$OUT" | grep -q "程序已启动"
+          echo "$OUT" | grep -q "rax"
+
+  # ---------------------------------------------------------------
+  # Windows x64：MinGW 交叉编译，验证 Win32 Debug API 后端可构建
+  # ---------------------------------------------------------------
+  windows-cross:
+    name: Windows x64（MinGW 交叉编译）
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake mingw-w64
+
+      - name: 交叉编译
+        run: bash scripts/build-windows.sh --cross
+
+      - name: 校验产物
+        run: |
+          file build-win/veridoc.exe
+          test -s build-win/veridoc.exe
+
+      - name: 上传二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: veridoc-windows-x86_64
+          path: build-win/veridoc.exe
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------
+  # PE 内嵌 DWARF：验证 Windows 变量加载器的 VA -> RVA 归一化
+  # ---------------------------------------------------------------
+  pe-dwarf:
+    name: PE 内嵌 DWARF 变量解码
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc mingw-w64 libdwarf-dev libelf-dev
+
+      - name: 运行 PE DWARF harness
+        run: bash tests/run_pe_dwarf_test.sh

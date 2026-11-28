@@ -432,7 +432,6 @@ static void load_cfi(Dwarf_Debug dw, cfi_vec_t *vec)
             Dwarf_Small version = 0;
             char *aug = NULL;
             Dwarf_Half ra_reg = 0;
-            Dwarf_Half off_size = 0;
             if (dwarf_get_cie_info(cie, &bytes, &version, &aug, &code_align,
                                    &data_align, &ra_reg, &init, &init_len,
                                    &err) != DW_DLV_OK) {
