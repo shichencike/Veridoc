@@ -17,12 +17,13 @@ vd_status_t vd_break(vd_debugger_t *dbg, const char *location)
     if (!dbg || !location) return VD_ERR_INVAL;
 
     unsigned long rel = 0;
+    unsigned long long absolute = 0;
     int is_absolute = 0;  /* 用户直接给的运行时地址，不加基址 */
 
     /* 1. 十六进制地址（视为绝对运行时地址） */
     if (location[0] == '0' && (location[1] == 'x' || location[1] == 'X')) {
         char *end = NULL;
-        rel = strtoul(location, &end, 16);
+        absolute = strtoull(location, &end, 16);
         if (end == location || *end != '\0') return VD_ERR_PARSE;
         is_absolute = 1;
     }
@@ -43,7 +44,8 @@ vd_status_t vd_break(vd_debugger_t *dbg, const char *location)
         if (!rel) return VD_ERR_NOTFOUND;
     }
 
-    unsigned long runtime_addr = is_absolute ? rel : rel + dbg->load_base;
+    unsigned long long runtime_addr = is_absolute ? absolute
+                                                  : (unsigned long long)rel + dbg->load_base;
     if (vd_bp_common_insert(dbg, runtime_addr, location) != 0) return VD_ERR_SYSCALL;
 
     /* 记录相对地址，供 run 后（load_base 已知时）重新计算 */
@@ -90,20 +92,20 @@ vd_status_t vd_resolve_line(const vd_debugger_t *dbg, const char *file,
     return VD_OK;
 }
 
-vd_status_t vd_addr_to_line(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_addr_to_line(const vd_debugger_t *dbg, unsigned long long addr,
                             char *file, size_t file_len, int *line)
 {
     if (!dbg || !file || !line) return VD_ERR_INVAL;
-    unsigned long rel = addr - dbg->load_base;
+    unsigned long rel = (unsigned long)(addr - dbg->load_base);
     return vd_line_by_addr(dbg, rel, file, file_len, line) == 0
                ? VD_OK : VD_ERR_NOTFOUND;
 }
 
-vd_status_t vd_addr_to_func(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_addr_to_func(const vd_debugger_t *dbg, unsigned long long addr,
                             char *func, size_t func_len)
 {
     if (!dbg || !func || func_len == 0) return VD_ERR_INVAL;
-    unsigned long rel = addr - dbg->load_base;
+    unsigned long rel = (unsigned long)(addr - dbg->load_base);
     return vd_sym_by_addr(dbg, rel, func, func_len) == 0
                ? VD_OK : VD_ERR_NOTFOUND;
 }
@@ -126,16 +128,18 @@ vd_frame_t *vd_backtrace(const vd_debugger_t *dbg, int max_frames, int *count)
     vd_frame_t *frames = vd_xmalloc(sizeof(vd_frame_t) * max_frames);
     memset(frames, 0, sizeof(vd_frame_t) * max_frames);
 
-    unsigned long rbp = regs.rbp;
-    unsigned long rip = regs.rip;
+    unsigned long long rbp = regs.rbp;
+    unsigned long long rsp = regs.rsp;
+    unsigned long long rip = regs.rip;
     int n = 0;
 
     for (int i = 0; i < max_frames; ++i) {
         frames[i].level = i;
         frames[i].addr = rip;
         frames[i].rbp = rbp;
+        frames[i].rsp = rsp;
 
-        unsigned long rel = rip - dbg->load_base;
+        unsigned long rel = (unsigned long)(rip - dbg->load_base);
         char func[256] = {0};
         if (vd_sym_by_addr(dbg, rel, func, sizeof(func)) == 0)
             frames[i].func = vd_xstrdup(func);
@@ -147,20 +151,29 @@ vd_frame_t *vd_backtrace(const vd_debugger_t *dbg, int max_frames, int *count)
             frames[i].line = line;
         }
 
+        /* 当前帧的 CFA 即上一层调用者在此处的 rsp */
+        vd_regs_t frame_regs = regs;
+        frame_regs.rip = rip;
+        frame_regs.rbp = rbp;
+        frame_regs.rsp = rsp;
+        unsigned long long cfa = vd_compute_cfa(dbg, &frame_regs, rel);
+        if (!cfa) cfa = rbp + 16;
+
         /* rip 取返回地址：当前 rbp + 8 处存放的值 */
-        unsigned long ret = 0;
+        unsigned long long ret = 0;
         if (vd_read_mem(dbg, rbp + sizeof(void *), &ret, sizeof(ret)) != VD_OK)
             break;
         if (ret == 0) break;
 
         /* 下一帧的 rbp */
-        unsigned long next_rbp = 0;
+        unsigned long long next_rbp = 0;
         if (vd_read_mem(dbg, rbp, &next_rbp, sizeof(next_rbp)) != VD_OK)
             break;
         if (next_rbp <= rbp) break;
 
         rip = ret;
         rbp = next_rbp;
+        rsp = cfa;
         ++n;
         if (n >= max_frames) break;
     }
@@ -179,6 +192,50 @@ void vd_frames_free(vd_frame_t *frames, int count)
     free(frames);
 }
 
+void vd_frame_reset(vd_debugger_t *dbg)
+{
+    if (!dbg) return;
+    dbg->cur_frame = 0;
+    dbg->frame_regs_valid = 0;
+    memset(&dbg->frame_regs, 0, sizeof(dbg->frame_regs));
+}
+
+int vd_frame_current(const vd_debugger_t *dbg)
+{
+    return dbg ? dbg->cur_frame : 0;
+}
+
+vd_status_t vd_frame_select(vd_debugger_t *dbg, int level)
+{
+    if (!dbg || level < 0) return VD_ERR_INVAL;
+    if (!dbg->running || dbg->pid <= 0) return VD_ERR_STATE;
+
+    int count = 0;
+    vd_frame_t *frames = vd_backtrace(dbg, level + 1 > 64 ? level + 1 : 64, &count);
+    if (!frames || level >= count) {
+        vd_frames_free(frames, count);
+        return VD_ERR_INVAL;
+    }
+
+    vd_regs_t regs;
+    if (vd_get_regs(dbg, &regs) != VD_OK) {
+        vd_frames_free(frames, count);
+        return VD_ERR_SYSCALL;
+    }
+
+    /* 上层帧只有 rip/rbp/rsp 可靠；其余寄存器沿用当前线程值。 */
+    regs.rip = frames[level].addr;
+    regs.rbp = frames[level].rbp;
+    regs.rsp = frames[level].rsp;
+
+    vd_frames_free(frames, count);
+
+    dbg->cur_frame = level;
+    dbg->frame_regs = regs;
+    dbg->frame_regs_valid = 1;
+    return VD_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* 表达式求值                                                          */
 /* ------------------------------------------------------------------ */
@@ -193,18 +250,25 @@ vd_status_t vd_eval(const vd_debugger_t *dbg, const char *expr, char **out)
 
     /* 1. 十六进制整数 */
     if (expr[0] == '0' && (expr[1] == 'x' || expr[1] == 'X')) {
-        unsigned long v = strtoul(expr, &end, 16);
+        unsigned long long v = strtoull(expr, &end, 16);
         if (end != expr && *end == '\0') {
             char buf[64];
-            snprintf(buf, sizeof(buf), "0x%lx (%lu)", v, v);
+            snprintf(buf, sizeof(buf), "0x%llx (%llu)", v, v);
             *out = vd_xstrdup(buf);
             return VD_OK;
         }
     }
 
-    /* 2. 寄存器名 */
+    /* 2. 寄存器名（若已选择上层帧，则显示该帧的上下文） */
     vd_regs_t regs;
-    if (vd_get_regs(dbg, &regs) == VD_OK) {
+    int have_regs = 0;
+    if (dbg->frame_regs_valid) {
+        regs = dbg->frame_regs;
+        have_regs = 1;
+    } else if (vd_get_regs(dbg, &regs) == VD_OK) {
+        have_regs = 1;
+    }
+    if (have_regs) {
 #define CHECK_REG(n) if (strcmp(expr, #n) == 0) { \
         char b[64]; snprintf(b, sizeof(b), "0x%llx (%llu)", regs.n, regs.n); \
         *out = vd_xstrdup(b); return VD_OK; }

@@ -1,17 +1,28 @@
 /*
- * dwarf_vars.c - DWARF 局部变量/参数信息加载（基于 libdwarf）
+ * dwarf_vars.c - DWARF 局部变量/参数信息加载（ELF / PE 内嵌 DWARF 共用）
  *
  * 关键约束：libdwarf 的 Dwarf_Debug 句柄在 dwarf_finish() 后失效，
  * 因此这里在加载阶段把 DIE 树中的函数范围、变量 location 字节码、
  * 类型编码以及 CFI 的 CFA 规则全部解码成纯数据，缓存到 dbg 中，
  * 供公共层在运行时求值时使用（见 src/var_eval.c）。
+ *
+ * ELF 的 DWARF 地址已是相对地址；MinGW PE 内嵌 DWARF 的地址是 VA，
+ * 加载时用 vd_dwarf_addr_base() 取 ImageBase 并归一化为 RVA。
  */
 #include "internal.h"
 
-#include <fcntl.h>
-#include <unistd.h>
 #include <libdwarf/libdwarf.h>
 #include <libdwarf/dwarf.h>
+
+/* 当前调试文件的地址归一化基址（ELF=0，PE=ImageBase） */
+static unsigned long long g_dwarf_base = 0;
+
+static unsigned long reloc_addr(unsigned long long addr)
+{
+    if (g_dwarf_base && addr >= g_dwarf_base)
+        return (unsigned long)(addr - g_dwarf_base);
+    return (unsigned long)addr;
+}
 
 /* ---------- 动态数组辅助（加载期局部使用） ---------- */
 typedef struct {
@@ -120,7 +131,7 @@ static vd_loc_op_t *decode_expr(const unsigned char *p, size_t len, int *count)
                     for (int k = 0; k < 8; ++k)
                         u |= (unsigned long long)p[i + k] << (8 * k);
                     i += 8;
-                    o->num = (long long)u;
+                    o->num = (long long)reloc_addr(u);
                 }
                 break;
             case DW_OP_const1u: if (i < len) o->num = p[i++]; break;
@@ -312,8 +323,8 @@ static void collect_vars(Dwarf_Debug dw, Dwarf_Die parent, var_vec_t *vec,
                     if (dwarf_loclist_n(loc_attr, &ll, &n, &err) == DW_DLV_OK) {
                         var.ops = decode_loclist(ll, n, &var.op_count);
                         if (n > 0 && ll[0]) {
-                            var.scope_low = (unsigned long)ll[0]->ld_lopc;
-                            var.scope_high = (unsigned long)ll[0]->ld_hipc;
+                            var.scope_low = reloc_addr(ll[0]->ld_lopc);
+                            var.scope_high = reloc_addr(ll[0]->ld_hipc);
                         }
                     }
                 }
@@ -325,9 +336,10 @@ static void collect_vars(Dwarf_Debug dw, Dwarf_Die parent, var_vec_t *vec,
                 free(var.ops);
             }
         } else if (tag == DW_TAG_lexical_block) {
+            Dwarf_Addr raw_lo = 0;
             unsigned long lo = 0, hi = 0;
-            Dwarf_Addr a = 0;
-            if (dwarf_lowpc(child, &a, &err) == DW_DLV_OK) lo = (unsigned long)a;
+            if (dwarf_lowpc(child, &raw_lo, &err) == DW_DLV_OK)
+                lo = reloc_addr(raw_lo);
             Dwarf_Attribute ha = 0;
             if (lo && dwarf_attr(child, DW_AT_high_pc, &ha, &err) == DW_DLV_OK) {
                 Dwarf_Unsigned hv = 0;
@@ -355,8 +367,9 @@ static void collect_vars(Dwarf_Debug dw, Dwarf_Die parent, var_vec_t *vec,
 static void process_subprogram(Dwarf_Debug dw, Dwarf_Die die, func_vec_t *vec)
 {
     Dwarf_Error err = 0;
-    Dwarf_Addr lo = 0, hi = 0;
-    if (dwarf_lowpc(die, &lo, &err) != DW_DLV_OK) return;
+    Dwarf_Addr raw_lo = 0;
+    if (dwarf_lowpc(die, &raw_lo, &err) != DW_DLV_OK) return;
+    unsigned long lo = reloc_addr(raw_lo);
 
     /* 读取 high_pc：DWARF4+ 常为相对 low_pc 的偏移（DW_FORM_udata 等），
      * dwarf_highpc() 对 constant form 会返回 ERROR，因此直接读属性。 */
@@ -364,7 +377,7 @@ static void process_subprogram(Dwarf_Debug dw, Dwarf_Die die, func_vec_t *vec)
     if (dwarf_attr(die, DW_AT_high_pc, &ha, &err) != DW_DLV_OK) return;
     Dwarf_Unsigned hval = 0;
     if (dwarf_formudata(ha, &hval, &err) != DW_DLV_OK) return;
-    hi = lo + hval;   /* hval 是相对偏移 */
+    unsigned long hi = lo + (unsigned long)hval;   /* hval 是相对偏移 */
     if (hi <= lo) return;
 
     char *name = NULL;
@@ -376,8 +389,8 @@ static void process_subprogram(Dwarf_Debug dw, Dwarf_Die die, func_vec_t *vec)
     vd_func_desc_t func;
     memset(&func, 0, sizeof(func));
     func.name = vd_xstrdup(name);
-    func.low = (unsigned long)lo;
-    func.high = (unsigned long)hi;
+    func.low = lo;
+    func.high = hi;
 
     var_vec_t vv = {0};
     collect_vars(dw, die, &vv, func.low, func.high);
@@ -437,8 +450,8 @@ static void load_cfi(Dwarf_Debug dw, cfi_vec_t *vec)
 
         vd_cfi_t cfi;
         memset(&cfi, 0, sizeof(cfi));
-        cfi.low_pc = (unsigned long)low;
-        cfi.high_pc = (unsigned long)(low + length);
+        cfi.low_pc = reloc_addr(low);
+        cfi.high_pc = reloc_addr(low + length);
         cfi.code_align = (unsigned)code_align;
         cfi.data_align = (long)data_align;
         if (init && init_len) {
@@ -462,15 +475,13 @@ int vd_vars_load(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->path) return -1;
 
-    int fd = open(dbg->path, O_RDONLY);
-    if (fd < 0) return -1;
+    g_dwarf_base = vd_dwarf_addr_base(dbg);
 
     Dwarf_Debug dw = 0;
     Dwarf_Error err = 0;
-    if (dwarf_init(fd, DW_DLC_READ, NULL, NULL, &dw, &err) != DW_DLV_OK) {
-        close(fd);
+    if (dwarf_init_path(dbg->path, 0, 0, DW_DLC_READ, 0, 0, 0, &dw,
+                        0, 0, 0, &err) != DW_DLV_OK)
         return -1;
-    }
 
     func_vec_t fvec = {0};
     cfi_vec_t cvec = {0};
@@ -500,7 +511,6 @@ int vd_vars_load(vd_debugger_t *dbg)
 
     load_cfi(dw, &cvec);
     dwarf_finish(dw, &err);
-    close(fd);
 
     dbg->funcs = fvec.v;
     dbg->func_count = fvec.count;

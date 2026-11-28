@@ -21,7 +21,7 @@ void vd_bp_common_free(vd_debugger_t *dbg)
     dbg->bp_count = dbg->bp_cap = 0;
 }
 
-vd_breakpoint_t *vd_bp_common_find_by_addr(vd_debugger_t *dbg, unsigned long addr)
+vd_breakpoint_t *vd_bp_common_find_by_addr(vd_debugger_t *dbg, unsigned long long addr)
 {
     for (int i = 0; i < dbg->bp_count; ++i)
         if (dbg->bps[i].addr == addr && dbg->bps[i].enabled)
@@ -29,7 +29,7 @@ vd_breakpoint_t *vd_bp_common_find_by_addr(vd_debugger_t *dbg, unsigned long add
     return NULL;
 }
 
-int vd_bp_common_insert(vd_debugger_t *dbg, unsigned long addr, const char *location)
+int vd_bp_common_insert(vd_debugger_t *dbg, unsigned long long addr, const char *location)
 {
     if (vd_bp_common_find_by_addr(dbg, addr)) return 0;
 
@@ -48,10 +48,10 @@ int vd_bp_common_insert(vd_debugger_t *dbg, unsigned long addr, const char *loca
 
     /* 进程已启动则立即激活（写入 INT3） */
     if (dbg->running) {
-        unsigned long word;
+        unsigned long long word;
         if (vd_platform_read_word(dbg, addr, &word) == 0) {
             bp->orig_byte = word & 0xff;
-            vd_platform_write_word(dbg, addr, (word & ~0xffUL) | 0xccUL);
+            vd_platform_write_word(dbg, addr, (word & ~0xffULL) | 0xccULL);
             bp->activated = 1;
         }
     }
@@ -65,10 +65,10 @@ int vd_bp_common_remove(vd_debugger_t *dbg, int number)
     vd_breakpoint_t *bp = &dbg->bps[number - 1];
 
     if (dbg->running && bp->enabled && bp->activated) {
-        unsigned long word;
+        unsigned long long word;
         if (vd_platform_read_word(dbg, bp->addr, &word) == 0)
             vd_platform_write_word(dbg, bp->addr,
-                                   (word & ~0xffUL) | (bp->orig_byte & 0xffUL));
+                                   (word & ~0xffULL) | (bp->orig_byte & 0xffULL));
     }
 
     free(bp->location);
@@ -80,18 +80,18 @@ int vd_bp_common_remove(vd_debugger_t *dbg, int number)
 
 void vd_bp_restore_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp)
 {
-    unsigned long word;
+    unsigned long long word;
     if (vd_platform_read_word(dbg, bp->addr, &word) != 0) return;
-    word = (word & ~0xffUL) | (bp->orig_byte & 0xffUL);
+    word = (word & ~0xffULL) | (bp->orig_byte & 0xffULL);
     vd_platform_write_word(dbg, bp->addr, word);
     bp->activated = 0;
 }
 
 void vd_bp_insert_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp)
 {
-    unsigned long word;
+    unsigned long long word;
     if (vd_platform_read_word(dbg, bp->addr, &word) != 0) return;
-    vd_platform_write_word(dbg, bp->addr, (word & ~0xffUL) | 0xccUL);
+    vd_platform_write_word(dbg, bp->addr, (word & ~0xffULL) | 0xccULL);
     bp->activated = 1;
 }
 
@@ -104,10 +104,10 @@ int vd_bp_activate_all(vd_debugger_t *dbg)
         /* PIE/PE：若断点在 run 前设置（存相对地址），用基址重算 */
         if (bp->rel_addr != 0 && dbg->load_base != 0)
             bp->addr = bp->rel_addr + dbg->load_base;
-        unsigned long word;
+        unsigned long long word;
         if (vd_platform_read_word(dbg, bp->addr, &word) != 0) continue;
         bp->orig_byte = word & 0xff;
-        vd_platform_write_word(dbg, bp->addr, (word & ~0xffUL) | 0xccUL);
+        vd_platform_write_word(dbg, bp->addr, (word & ~0xffULL) | 0xccULL);
         bp->activated = 1;
     }
     return 0;

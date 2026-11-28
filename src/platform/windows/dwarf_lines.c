@@ -13,46 +13,6 @@
 
 #include <libdwarf/libdwarf.h>
 
-/* 从 PE 头读取 ImageBase（PE32+ / PE32） */
-static unsigned long long pe_image_base(const char *path)
-{
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;
-    unsigned long long base = 0;
-    unsigned char dos[64];
-    if (fread(dos, 1, sizeof(dos), fp) != sizeof(dos)) { fclose(fp); return 0; }
-    unsigned int lfanew = dos[0x3c] | (dos[0x3d] << 8) |
-                          (dos[0x3e] << 16) | ((unsigned)dos[0x3f] << 24);
-    fseek(fp, lfanew, SEEK_SET);
-    unsigned char nt[24];
-    if (fread(nt, 1, sizeof(nt), fp) != sizeof(nt)) { fclose(fp); return 0; }
-    /* nt[0..3] = "PE\0\0", nt[4..5] = Machine, nt[6..7] = NumberOfSections,
-     * nt[24] 起是 OptionalHeader。这里只读 machine 判断 PE32+/PE32 */
-    unsigned short machine = nt[4] | (nt[5] << 8);
-    fseek(fp, lfanew + 24, SEEK_SET);   /* OptionalHeader 起点 */
-    unsigned char opt[2];
-    fread(opt, 1, 2, fp);
-    unsigned short magic = opt[0] | (opt[1] << 8);
-    if (magic == 0x20b) {  /* PE32+ */
-        unsigned char b[8];
-        fseek(fp, lfanew + 24 + 24, SEEK_SET);   /* ImageBase 在 +24 */
-        if (fread(b, 1, 8, fp) == 8) {
-            base = 0;
-            for (int i = 0; i < 8; ++i) base |= (unsigned long long)b[i] << (8 * i);
-        }
-    } else if (magic == 0x10b) {  /* PE32 */
-        unsigned char b[4];
-        fseek(fp, lfanew + 24 + 28, SEEK_SET);
-        if (fread(b, 1, 4, fp) == 4) {
-            base = 0;
-            for (int i = 0; i < 4; ++i) base |= (unsigned long long)b[i] << (8 * i);
-        }
-    }
-    (void)machine;
-    fclose(fp);
-    return base;
-}
-
 static int cmp_line(const void *a, const void *b)
 {
     const vd_line_entry_t *la = a, *lb = b;
@@ -79,7 +39,7 @@ static void add_line(vd_debugger_t *dbg, unsigned long rva,
 int vd_lines_load(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->path) return -1;
-    unsigned long long image_base = pe_image_base(dbg->path);
+    unsigned long long image_base = vd_dwarf_addr_base(dbg);
     if (!image_base) image_base = 0x140000000ULL;   /* 默认 PE32+ 基址 */
 
     Dwarf_Debug dw = 0;

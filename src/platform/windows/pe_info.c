@@ -10,6 +10,51 @@
 
 #include <windows.h>
 
+/* 从 PE 文件读取 ImageBase（PE32+ / PE32），用于把 DWARF VA 归一化为 RVA */
+static unsigned long long pe_image_base(const char *path)
+{
+    if (!path) return 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+
+    unsigned char dos[64];
+    unsigned long long base = 0;
+    if (fread(dos, 1, sizeof(dos), fp) != sizeof(dos)) { fclose(fp); return 0; }
+
+    unsigned int lfanew = dos[0x3c] | (dos[0x3d] << 8) |
+                          (dos[0x3e] << 16) | ((unsigned)dos[0x3f] << 24);
+    fseek(fp, lfanew, SEEK_SET);
+
+    unsigned char nt[24];
+    if (fread(nt, 1, sizeof(nt), fp) != sizeof(nt)) { fclose(fp); return 0; }
+
+    fseek(fp, lfanew + 24, SEEK_SET);   /* OptionalHeader 起点 */
+    unsigned char magic_bytes[2] = {0};
+    if (fread(magic_bytes, 1, 2, fp) != 2) { fclose(fp); return 0; }
+    unsigned short magic = magic_bytes[0] | (magic_bytes[1] << 8);
+
+    if (magic == 0x20b) {              /* PE32+ */
+        unsigned char b[8];
+        fseek(fp, lfanew + 24 + 24, SEEK_SET);
+        if (fread(b, 1, 8, fp) == 8) {
+            for (int i = 0; i < 8; ++i) base |= (unsigned long long)b[i] << (8 * i);
+        }
+    } else if (magic == 0x10b) {       /* PE32 */
+        unsigned char b[4];
+        fseek(fp, lfanew + 24 + 28, SEEK_SET);
+        if (fread(b, 1, 4, fp) == 4) {
+            for (int i = 0; i < 4; ++i) base |= (unsigned long long)b[i] << (8 * i);
+        }
+    }
+    fclose(fp);
+    return base;
+}
+
+unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg)
+{
+    return dbg ? pe_image_base(dbg->path) : 0;
+}
+
 /* PE 头部辅助 */
 static IMAGE_DOS_HEADER *pe_dos(unsigned char *base) { return (IMAGE_DOS_HEADER *)base; }
 static IMAGE_NT_HEADERS64 *pe_nt(unsigned char *base)
@@ -113,13 +158,11 @@ int vd_sym_by_addr(const vd_debugger_t *dbg, unsigned long rel, char *buf, size_
     return 0;
 }
 
-/* Windows 暂不支持 DWARF 变量求值（PE/COFF 无内嵌 DWARF 时） */
-int  vd_vars_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
-void vd_vars_free(vd_debugger_t *dbg) { (void)dbg; }
-
-/* Windows 行号支持见同目录 dwarf_lines.c（可选 libdwarf）；
+/* Windows 行号与变量求值见同目录 dwarf_lines.c（可选 libdwarf）；
  * 未提供 libdwarf 时用以下 stub 降级。 */
 #ifndef VD_WINDOWS_WITH_DWARF
+int  vd_vars_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
+void vd_vars_free(vd_debugger_t *dbg) { (void)dbg; }
 int vd_lines_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
 void vd_lines_free(vd_debugger_t *dbg) { (void)dbg; }
 int vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel,
@@ -147,5 +190,6 @@ int vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel, char *file, siz
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int line) { (void)dbg; (void)file; (void)line; return 0; }
 int  vd_vars_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
 void vd_vars_free(vd_debugger_t *dbg) { (void)dbg; }
+unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg) { (void)dbg; return 0; }
 
 #endif

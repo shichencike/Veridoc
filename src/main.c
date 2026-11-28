@@ -93,7 +93,7 @@ static void cmd_info_break(void)
     printf("%-4s %-18s %-24s %-8s %s\n",
            "----", "------------------", "------------------------", "--------", "------");
     for (int i = 0; i < count; ++i) {
-        printf("%-4d 0x%-16lx %-24s %-8d %s\n",
+        printf("%-4d 0x%-16llx %-24s %-8d %s\n",
                i + 1, bps[i].addr,
                bps[i].location ? bps[i].location : "-",
                bps[i].hit_count,
@@ -152,23 +152,63 @@ static void cmd_backtrace(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     int count = 0;
+    int current = vd_frame_current(g_dbg);
     vd_frame_t *frames = vd_backtrace(g_dbg, 32, &count);
     if (!frames || count == 0) { printf("无法获取调用栈。\n"); return; }
 
     printf(COLOR_BOLD "调用栈 (" COLOR_RESET "%d 帧" COLOR_BOLD "):" COLOR_RESET "\n", count);
     for (int i = 0; i < count; ++i) {
-        printf("  #%d  ", i);
+        if (i == current)
+            printf(COLOR_GREEN "=>" COLOR_RESET " ");
+        else
+            printf("   ");
+        printf("#%d  ", i);
         if (frames[i].func)
             printf(COLOR_CYAN "%s" COLOR_RESET, frames[i].func);
         else
-            printf("0x%lx", frames[i].addr);
+            printf("0x%llx", frames[i].addr);
         if (frames[i].file && frames[i].line > 0)
             printf("  at %s:%d", frames[i].file, frames[i].line);
         else if (frames[i].func)
-            printf("  (0x%lx)", frames[i].addr);
+            printf("  (0x%llx)", frames[i].addr);
         printf("\n");
     }
     vd_frames_free(frames, count);
+}
+
+static void cmd_frame(const char *arg)
+{
+    if (!arg || !*arg) {
+        printf("当前帧: #%d（用 frame <编号> 选择，或 up/down 移动）\n",
+               vd_frame_current(g_dbg));
+        return;
+    }
+    int level = atoi(arg);
+    if (vd_frame_select(g_dbg, level) == VD_OK)
+        printf("当前帧: #%d\n", level);
+    else
+        print_error("无效的帧编号");
+}
+
+static void cmd_up(const char *arg)
+{
+    (void)arg;
+    int next = vd_frame_current(g_dbg) + 1;
+    if (vd_frame_select(g_dbg, next) == VD_OK)
+        printf("当前帧: #%d\n", next);
+    else
+        print_error("已经在最外层帧");
+}
+
+static void cmd_down(const char *arg)
+{
+    (void)arg;
+    int next = vd_frame_current(g_dbg) - 1;
+    if (next < 0) next = 0;
+    if (vd_frame_select(g_dbg, next) == VD_OK)
+        printf("当前帧: #%d\n", next);
+    else
+        print_error("无法移动到内层帧");
 }
 
 static void cmd_regs(void)
@@ -191,7 +231,7 @@ static void cmd_regs(void)
 
 static void cmd_disasm(const char *arg)
 {
-    unsigned long addr = 0;
+    unsigned long long addr = 0;
     vd_regs_t regs;
     if (vd_get_regs(g_dbg, &regs) == VD_OK) addr = regs.rip;
     size_t bytes = arg && *arg ? (size_t)atoi(arg) : 32;
@@ -202,7 +242,7 @@ static void cmd_disasm(const char *arg)
         print_error("反汇编失败");
         return;
     }
-    printf(COLOR_BOLD "反汇编 @ 0x%lx:" COLOR_RESET "\n%s", addr, out);
+    printf(COLOR_BOLD "反汇编 @ 0x%llx:" COLOR_RESET "\n%s", addr, out);
     vd_free(out);
 }
 
@@ -275,6 +315,9 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "n") == 0) cmd_next();
     else if (strcmp(cmd, "finish") == 0) cmd_finish();
     else if (strcmp(cmd, "backtrace") == 0 || strcmp(cmd, "bt") == 0) cmd_backtrace();
+    else if (strcmp(cmd, "frame") == 0) cmd_frame(arg);
+    else if (strcmp(cmd, "up") == 0) cmd_up(arg);
+    else if (strcmp(cmd, "down") == 0) cmd_down(arg);
     else if (strcmp(cmd, "regs") == 0) cmd_regs();
     else if (strcmp(cmd, "disasm") == 0) cmd_disasm(arg);
     else if (strcmp(cmd, "print") == 0 || strcmp(cmd, "p") == 0) cmd_print(arg);

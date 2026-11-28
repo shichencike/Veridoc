@@ -12,7 +12,13 @@
 #include <stdio.h>
 #include <string.h>
 
-unsigned long vd_get_load_base(pid_t pid, const char *path)
+unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg)
+{
+    (void)dbg;
+    return 0;   /* ELF 的 DWARF 地址已经是相对地址 */
+}
+
+unsigned long long vd_get_load_base(pid_t pid, const char *path)
 {
     char maps_path[64];
     snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
@@ -22,15 +28,15 @@ unsigned long vd_get_load_base(pid_t pid, const char *path)
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
 
-    unsigned long lowest = 0;
+    unsigned long long lowest = 0;
     char line[512];
     while (fgets(line, sizeof(line), fp)) {
         /* 匹配属于该可执行文件的映射（路径以程序名结尾，可带 " (deleted)"） */
         const char *p = strstr(line, base);
         if (!p) continue;
         /* 确保匹配的是文件名字段而非其他位置：跳过权限字段后应能找到 */
-        unsigned long start;
-        if (sscanf(line, "%lx-", &start) != 1) continue;
+        unsigned long long start;
+        if (sscanf(line, "%llx-", &start) != 1) continue;
         if (lowest == 0 || start < lowest) lowest = start;
     }
     fclose(fp);

@@ -11,7 +11,8 @@ long factorial(int n) {
 
 int main(void) {
     int n = 5;
+    int base = n + 1;
     long answer = factorial(n);
-    printf("factorial(%d) = %ld\n", n, answer);
+    printf("factorial(%d) = %ld (base=%d)\n", n, answer, base);
     return 0;
 }

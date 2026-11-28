@@ -68,6 +68,16 @@ check "print 参数 n" "$OUT" "n = 5"
 check "print 局部变量 result" "$OUT" "result = 1"
 
 echo ""
+echo "[测试 7] 多帧变量选择（frame / up / down）"
+OUT=$(printf 'break factorial\nrun\ncontinue\nnext\nnext\nnext\nnext\nnext\nup\nprint n\nprint base\ndown\nprint result\nframe 1\nprint base\nquit\n' | timeout 20 ./veridoc examples/demo 2>&1)
+check "up 切换到调用者帧" "$OUT" "当前帧: #1"
+check "上层帧参数 n" "$OUT" "n = 5"
+check "上层帧局部变量 base" "$OUT" "base = 6"
+check "down 回到栈顶帧" "$OUT" "当前帧: #0"
+check "栈顶局部变量 result" "$OUT" "result = 1"
+check "frame 指定帧" "$OUT" "当前帧: #1"
+
+echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
 echo "================================"

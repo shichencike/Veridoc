@@ -34,7 +34,7 @@ typedef enum {
 /* 断点                                                                */
 /* ------------------------------------------------------------------ */
 typedef struct vd_breakpoint {
-    unsigned long addr;      /* 断点运行时地址 */
+    unsigned long long addr; /* 断点运行时地址（64 位，兼容 Windows LLP64） */
     unsigned long rel_addr;  /* 相对地址（符号/DWARF 的原始值，PIE 需加基址） */
     unsigned long orig_byte; /* 被替换的原始字节（低 8 位有效） */
     char *location;          /* 用户给出的位置描述（函数/地址/文件:行） */
@@ -48,8 +48,9 @@ typedef struct vd_breakpoint {
 /* ------------------------------------------------------------------ */
 typedef struct vd_frame {
     int level;               /* 0 = 栈顶 */
-    unsigned long addr;      /* 返回地址 / 指令地址 */
-    unsigned long rbp;       /* 帧基址 */
+    unsigned long long addr; /* 返回地址 / 指令地址（64 位） */
+    unsigned long long rbp;  /* 帧基址 */
+    unsigned long long rsp;  /* 栈指针（上层帧由 CFA 推导） */
     char *func;              /* 函数名（可能未知） */
     char *file;              /* 源文件（可能未知） */
     int line;                /* 行号（0 = 未知） */
@@ -141,11 +142,11 @@ vd_status_t vd_get_regs(const vd_debugger_t *dbg, vd_regs_t *regs);
 vd_status_t vd_set_reg(vd_debugger_t *dbg, const char *name, unsigned long long value);
 
 /** 从被调试进程读取内存。 */
-vd_status_t vd_read_mem(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_read_mem(const vd_debugger_t *dbg, unsigned long long addr,
                         void *buf, size_t len);
 
 /** 向被调试进程写入内存。 */
-vd_status_t vd_write_mem(vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_write_mem(vd_debugger_t *dbg, unsigned long long addr,
                          const void *buf, size_t len);
 
 /* ------------------------------------------------------------------ */
@@ -161,11 +162,11 @@ vd_status_t vd_resolve_line(const vd_debugger_t *dbg, const char *file,
                             int line, unsigned long *addr);
 
 /** 把地址解析为 文件:行。file 缓冲区由调用者提供。 */
-vd_status_t vd_addr_to_line(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_addr_to_line(const vd_debugger_t *dbg, unsigned long long addr,
                             char *file, size_t file_len, int *line);
 
 /** 把地址解析为最接近的函数名。 */
-vd_status_t vd_addr_to_func(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_addr_to_func(const vd_debugger_t *dbg, unsigned long long addr,
                             char *func, size_t func_len);
 
 /* ------------------------------------------------------------------ */
@@ -178,8 +179,14 @@ vd_frame_t *vd_backtrace(const vd_debugger_t *dbg, int max_frames, int *count);
 /** 释放 vd_backtrace 返回的帧数组。 */
 void vd_frames_free(vd_frame_t *frames, int count);
 
+/** 选择调用栈中的当前帧（0 = 栈顶）。成功返回 VD_OK。 */
+vd_status_t vd_frame_select(vd_debugger_t *dbg, int level);
+
+/** 返回当前选中的帧编号（0 = 栈顶）。 */
+int vd_frame_current(const vd_debugger_t *dbg);
+
 /** 反汇编指定地址附近的若干字节，结果写入 out（需 vd_free 释放）。 */
-vd_status_t vd_disassemble(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_disassemble(const vd_debugger_t *dbg, unsigned long long addr,
                            size_t max_bytes, char **out);
 
 /* ------------------------------------------------------------------ */

@@ -18,20 +18,25 @@
 /* 平台内存字读写（供公共断点层使用）                                  */
 /* ------------------------------------------------------------------ */
 
-int vd_platform_read_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long *word)
+int vd_platform_read_word(const vd_debugger_t *dbg, unsigned long long addr,
+                          unsigned long long *word)
 {
     if (!dbg || !word) return -1;
     errno = 0;
-    long w = ptrace(PTRACE_PEEKTEXT, (pid_t)dbg->pid, (void *)addr, NULL);
+    long w = ptrace(PTRACE_PEEKTEXT, (pid_t)dbg->pid,
+                    (void *)(unsigned long)addr, NULL);
     if (w == -1 && errno) return -1;
-    *word = (unsigned long)w;
+    *word = (unsigned long long)(unsigned long)w;
     return 0;
 }
 
-int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long word)
+int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long long addr,
+                           unsigned long long word)
 {
     if (!dbg) return -1;
-    return ptrace(PTRACE_POKETEXT, (pid_t)dbg->pid, (void *)addr, (void *)word) < 0 ? -1 : 0;
+    return ptrace(PTRACE_POKETEXT, (pid_t)dbg->pid,
+                  (void *)(unsigned long)addr,
+                  (void *)(unsigned long)word) < 0 ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -132,6 +137,7 @@ vd_status_t vd_run(vd_debugger_t *dbg)
 
     dbg->pid = pid;
     dbg->running = 1;
+    vd_frame_reset(dbg);
 
     int status;
     if (waitpid(pid, &status, 0) < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
@@ -207,35 +213,37 @@ static vd_status_t vd_step_internal(vd_debugger_t *dbg)
 vd_status_t vd_step(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->running) return VD_ERR_STATE;
+    vd_frame_reset(dbg);
     return vd_step_internal(dbg);
 }
 
 vd_status_t vd_next(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->running) return VD_ERR_STATE;
+    vd_frame_reset(dbg);
     vd_regs_t regs;
     if (vd_get_regs(dbg, &regs) != VD_OK) return VD_ERR_SYSCALL;
 
-    unsigned long word = 0;
+    unsigned long long word = 0;
     if (vd_platform_read_word(dbg, regs.rip, &word) != 0)
         return vd_step_internal(dbg);
 
     unsigned char op = word & 0xff;
     if (op == 0xe8 || op == 0x9a || op == 0xff) {
         /* call 指令：跳过整个调用 */
-        unsigned long next = regs.rip + (op == 0xe8 ? 5 : 2);
-        unsigned long word2;
+        unsigned long long next = regs.rip + (op == 0xe8 ? 5 : 2);
+        unsigned long long word2;
         int have = (vd_platform_read_word(dbg, next, &word2) == 0);
-        if (have) vd_platform_write_word(dbg, next, (word2 & ~0xffUL) | 0xccUL);
+        if (have) vd_platform_write_word(dbg, next, (word2 & ~0xffULL) | 0xccULL);
 
         if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0)
             return VD_ERR_SYSCALL;
         vd_wait(dbg);
 
         if (have) {
-            unsigned long w;
+            unsigned long long w;
             if (vd_platform_read_word(dbg, next, &w) == 0)
-                vd_platform_write_word(dbg, next, (w & ~0xffUL) | (word2 & 0xffUL));
+                vd_platform_write_word(dbg, next, (w & ~0xffULL) | (word2 & 0xffULL));
             vd_regs_t r;
             if (vd_get_regs(dbg, &r) == VD_OK) {
                 r.rip = next;
@@ -252,23 +260,24 @@ vd_status_t vd_next(vd_debugger_t *dbg)
 vd_status_t vd_finish(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->running) return VD_ERR_STATE;
+    vd_frame_reset(dbg);
     int count = 0;
     vd_frame_t *frames = vd_backtrace(dbg, 2, &count);
     if (!frames || count < 1) { if (frames) vd_frames_free(frames, count); return VD_ERR_STATE; }
-    unsigned long ret_addr = frames[0].addr;
+    unsigned long long ret_addr = frames[0].addr;
     vd_frames_free(frames, count);
 
-    unsigned long word;
+    unsigned long long word;
     if (vd_platform_read_word(dbg, ret_addr, &word) != 0) return VD_ERR_SYSCALL;
-    vd_platform_write_word(dbg, ret_addr, (word & ~0xffUL) | 0xccUL);
+    vd_platform_write_word(dbg, ret_addr, (word & ~0xffULL) | 0xccULL);
 
     if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0)
         return VD_ERR_SYSCALL;
     vd_wait(dbg);
 
-    unsigned long w;
+    unsigned long long w;
     if (vd_platform_read_word(dbg, ret_addr, &w) == 0)
-        vd_platform_write_word(dbg, ret_addr, (w & ~0xffUL) | (word & 0xffUL));
+        vd_platform_write_word(dbg, ret_addr, (w & ~0xffULL) | (word & 0xffULL));
     vd_regs_t r;
     if (vd_get_regs(dbg, &r) == VD_OK) {
         r.rip = ret_addr;
@@ -281,6 +290,7 @@ vd_status_t vd_finish(vd_debugger_t *dbg)
 vd_status_t vd_continue(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->running) return VD_ERR_STATE;
+    vd_frame_reset(dbg);
 
     vd_regs_t regs;
     if (vd_get_regs(dbg, &regs) == VD_OK) {
@@ -306,6 +316,7 @@ vd_status_t vd_kill(vd_debugger_t *dbg)
     if (dbg->running) waitpid((pid_t)dbg->pid, NULL, 0);
     dbg->running = 0;
     dbg->pid = -1;
+    vd_frame_reset(dbg);
     return VD_OK;
 }
 
@@ -357,14 +368,14 @@ vd_status_t vd_set_reg(vd_debugger_t *dbg, const char *name, unsigned long long 
 /* 内存                                                                */
 /* ------------------------------------------------------------------ */
 
-vd_status_t vd_read_mem(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_read_mem(const vd_debugger_t *dbg, unsigned long long addr,
                         void *buf, size_t len)
 {
     if (!dbg || !buf || dbg->pid <= 0) return VD_ERR_INVAL;
     unsigned char *p = buf;
     size_t done = 0;
     while (done < len) {
-        unsigned long word;
+        unsigned long long word;
         if (vd_platform_read_word(dbg, addr + done, &word) != 0) return VD_ERR_SYSCALL;
         size_t n = len - done < sizeof(word) ? len - done : sizeof(word);
         memcpy(p + done, &word, n);
@@ -373,17 +384,17 @@ vd_status_t vd_read_mem(const vd_debugger_t *dbg, unsigned long addr,
     return VD_OK;
 }
 
-vd_status_t vd_write_mem(vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_write_mem(vd_debugger_t *dbg, unsigned long long addr,
                          const void *buf, size_t len)
 {
     if (!dbg || !buf || dbg->pid <= 0) return VD_ERR_INVAL;
     const unsigned char *p = buf;
     size_t done = 0;
     while (done < len) {
-        unsigned long old;
+        unsigned long long old;
         if (vd_platform_read_word(dbg, addr + done, &old) != 0) return VD_ERR_SYSCALL;
         size_t n = len - done < sizeof(old) ? len - done : sizeof(old);
-        unsigned long new_word = old;
+        unsigned long long new_word = old;
         memcpy(&new_word, p + done, n);
         if (vd_platform_write_word(dbg, addr + done, new_word) != 0) return VD_ERR_SYSCALL;
         done += n;

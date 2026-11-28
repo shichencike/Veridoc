@@ -164,10 +164,15 @@ struct vd_debugger {
 
     /* 当前停止状态 */
     int stop_signal;
-    unsigned long stop_addr;
+    unsigned long long stop_addr;
 
-    /* 加载基址（POSIX: PIE 基址；Windows: PE 映像基址） */
-    unsigned long load_base;
+    /* 当前选中栈帧（0 = 栈顶）；saved_regs 是该帧求值上下文 */
+    int cur_frame;
+    int frame_regs_valid;
+    vd_regs_t frame_regs;
+
+    /* 运行时加载基址（POSIX: PIE 基址；Windows: PE 映像基址），必须 64 位 */
+    unsigned long long load_base;
 
 #ifdef VD_WINDOWS
     HANDLE h_process;        /* 被调试进程句柄 */
@@ -183,17 +188,17 @@ struct vd_debugger {
 /* ---- 公共层实现（platform/breakpoint_common.c）---- */
 void vd_bp_common_init(vd_debugger_t *dbg);
 void vd_bp_common_free(vd_debugger_t *dbg);
-int  vd_bp_common_insert(vd_debugger_t *dbg, unsigned long addr, const char *location);
+int  vd_bp_common_insert(vd_debugger_t *dbg, unsigned long long addr, const char *location);
 int  vd_bp_common_remove(vd_debugger_t *dbg, int number);
-vd_breakpoint_t *vd_bp_common_find_by_addr(vd_debugger_t *dbg, unsigned long addr);
+vd_breakpoint_t *vd_bp_common_find_by_addr(vd_debugger_t *dbg, unsigned long long addr);
 void vd_bp_restore_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp);
 void vd_bp_insert_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp);
 int  vd_bp_activate_all(vd_debugger_t *dbg);
 int  vd_bp_disable_all(vd_debugger_t *dbg);
 
-/* ---- 平台后端实现：内存字读写 ---- */
-int vd_platform_read_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long *word);
-int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long word);
+/* ---- 平台后端实现：内存字读写（地址与字均按 64 位）---- */
+int vd_platform_read_word(const vd_debugger_t *dbg, unsigned long long addr, unsigned long long *word);
+int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long long addr, unsigned long long word);
 
 /* ---- 符号 / 行号后端 ---- */
 int  vd_sym_load(vd_debugger_t *dbg);
@@ -206,15 +211,21 @@ int  vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel,
                      char *file, size_t file_len, int *line);
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int line);
 
-/* ---- DWARF 变量描述后端（POSIX: libdwarf；Windows/精简: stub）---- */
+/* ---- DWARF 变量描述后端（ELF / PE 内嵌 DWARF，共用 libdwarf）---- */
 int  vd_vars_load(vd_debugger_t *dbg);
 void vd_vars_free(vd_debugger_t *dbg);
 
-/* ---- POSIX: PIE 基址 ---- */
-unsigned long vd_get_load_base(pid_t pid, const char *path);
+/* DWARF 地址归一化基址：ELF=0，PE=ImageBase */
+unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg);
+
+/* ---- POSIX: PIE 基址（运行时地址，64 位）---- */
+unsigned long long vd_get_load_base(pid_t pid, const char *path);
 
 /* ---- DWARF 变量求值（公共层 var_eval.c）---- */
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out);
+unsigned long long vd_compute_cfa(const vd_debugger_t *dbg, const vd_regs_t *regs,
+                                  unsigned long rel_pc);
+void vd_frame_reset(vd_debugger_t *dbg);
 
 /* ---- 工具 ---- */
 void *vd_xmalloc(size_t n);

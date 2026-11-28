@@ -22,7 +22,7 @@
 #  define VD_CS_MODE CS_MODE_64
 #endif
 
-vd_status_t vd_disassemble(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_disassemble(const vd_debugger_t *dbg, unsigned long long addr,
                            size_t max_bytes, char **out)
 {
     if (!dbg || !out) return VD_ERR_INVAL;
@@ -69,7 +69,7 @@ vd_status_t vd_disassemble(const vd_debugger_t *dbg, unsigned long addr,
 
 #else /* VD_NO_CAPSTONE */
 
-vd_status_t vd_disassemble(const vd_debugger_t *dbg, unsigned long addr,
+vd_status_t vd_disassemble(const vd_debugger_t *dbg, unsigned long long addr,
                            size_t max_bytes, char **out)
 {
     (void)max_bytes;

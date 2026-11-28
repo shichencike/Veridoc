@@ -150,8 +150,8 @@ static void run_cfi(const unsigned char *ops, size_t len, unsigned long *loc,
 }
 
 /* 根据相对 PC 用 CFI 解释出 CFA：CFA = 寄存器值 + 偏移 */
-static long long compute_cfa(const vd_debugger_t *dbg, const vd_regs_t *regs,
-                             unsigned long rel_pc)
+unsigned long long vd_compute_cfa(const vd_debugger_t *dbg, const vd_regs_t *regs,
+                                  unsigned long rel_pc)
 {
     for (int i = 0; i < dbg->cfi_count; ++i) {
         vd_cfi_t *c = &dbg->cfis[i];
@@ -170,10 +170,10 @@ static long long compute_cfa(const vd_debugger_t *dbg, const vd_regs_t *regs,
 
         unsigned long long rv = 0;
         if (reg_value(regs, st.reg, &rv) == 0)
-            return (long long)rv + st.offset;
+            return (unsigned long long)((long long)rv + st.offset);
     }
     /* 未找到 CFI：退回 x86-64 标准帧 */
-    return (long long)regs->rbp + 16;
+    return regs->rbp + 16;
 }
 
 /* 按当前相对 PC 找包含它的函数 */
@@ -215,7 +215,7 @@ static unsigned long long read_int(const vd_debugger_t *dbg,
 {
     unsigned char buf[16] = {0};
     if (sz == 0 || sz > sizeof(buf)) return 0;
-    if (vd_read_mem(dbg, (unsigned long)addr, buf, sz) != VD_OK) return 0;
+    if (vd_read_mem(dbg, addr, buf, sz) != VD_OK) return 0;
 
     unsigned long long u = 0;
     for (size_t i = 0; i < sz; ++i) u |= (unsigned long long)buf[i] << (8 * i);
@@ -240,7 +240,7 @@ static int eval_expr(const vd_debugger_t *dbg, const vd_regs_t *regs,
 {
     unsigned long long stack[VD_STACK_MAX];
     int sp = 0;
-    long long cfa = compute_cfa(dbg, regs, rel_pc);
+    unsigned long long cfa = vd_compute_cfa(dbg, regs, rel_pc);
     memset(res, 0, sizeof(*res));
 
 #define PUSH(v) do { if (sp < VD_STACK_MAX) stack[sp++] = (unsigned long long)(v); } while (0)
@@ -378,7 +378,11 @@ vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
     if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_NOTFOUND;
 
     vd_regs_t regs;
-    if (vd_get_regs(dbg, &regs) != VD_OK) return VD_ERR_NOTFOUND;
+    if (dbg->frame_regs_valid) {
+        regs = dbg->frame_regs;
+    } else if (vd_get_regs(dbg, &regs) != VD_OK) {
+        return VD_ERR_NOTFOUND;
+    }
 
     unsigned long rel_pc = (unsigned long)(regs.rip - (unsigned long long)dbg->load_base);
     vd_func_desc_t *f = find_func(dbg, rel_pc);

@@ -5,7 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 option(VD_WITH_DWARF "启用 DWARF 源码级调试（需要 libdwarf）" ON)
-option(VD_WINDOWS_DWARF "Windows 下启用 PE 内嵌 DWARF 行号（需要 MinGW libdwarf）" OFF)
+option(VD_WINDOWS_DWARF "Windows 下启用 PE 内嵌 DWARF 行号与局部变量求值（需要 MinGW libdwarf）" OFF)
 option(VD_STATIC     "尽量静态链接" OFF)
 
 # -------------------------------------------------------------------
@@ -73,7 +73,10 @@ if(WIN32)
     )
     if(VD_HAVE_WIN_DWARF)
         add_definitions(-DVD_WINDOWS_WITH_DWARF)
-        list(APPEND VD_PLATFORM_SOURCES src/platform/windows/dwarf_lines.c)
+        # DWARF 变量/CFI 加载器本身与平台无关（VA->RVA 由 vd_dwarf_addr_base 提供）
+        list(APPEND VD_PLATFORM_SOURCES
+             src/platform/posix/dwarf_vars.c
+             src/platform/windows/dwarf_lines.c)
         list(APPEND VD_PLATFORM_DEPS ${WDWARF_LIBRARY})
         set(DWARF_INCLUDE_DIR ${WDWARF_INCLUDE_DIR})
     endif()
