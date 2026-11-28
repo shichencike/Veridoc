@@ -1,17 +1,23 @@
-/* internal.h - Veridoc 内部共享定义（不对外暴露） */
+/* internal.h - Veridoc 内部共享定义（后端 + 公共层） */
 #ifndef VD_INTERNAL_H
 #define VD_INTERNAL_H
 
 #include "veridoc.h"
 
-#include <dwarf.h>
-#include <libdwarf.h>
-#include <elf.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ELF 符号 */
+/* 编译期平台标识 */
+#if defined(_WIN32) || defined(__MINGW32__)
+#  define VD_WINDOWS 1
+#  include <windows.h>
+#else
+#  define VD_POSIX 1
+#  include <sys/types.h>
+#endif
+
+/* 符号表条目（POSIX: ELF；Windows: PE/COFF） */
 typedef struct {
     char *name;
     unsigned long value;
@@ -20,27 +26,21 @@ typedef struct {
     int binding;
 } vd_symbol_t;
 
-/* DWARF 行号表条目 */
+/* 源码行表条目 */
 typedef struct {
     unsigned long addr;
     char *file;
     int line;
 } vd_line_entry_t;
 
-/* DWARF 变量描述（简化） */
-typedef struct {
-    char *name;
-    long offset;             /* 相对帧基址的偏移（可能通过 location 计算） */
-    int has_location;
-} vd_var_t;
-
+/* 调试器对象 */
 struct vd_debugger {
     char *path;              /* 可执行文件绝对路径 */
-    pid_t pid;               /* 被调试进程 PID */
-    int running;             /* 进程是否在运行 */
-    int initialized;         /* 是否已加载可执行文件 */
+    long long pid;           /* 进程 ID（Windows 存 DWORD） */
+    int running;
+    int initialized;
 
-    /* 断点 */
+    /* 断点（公共层管理） */
     vd_breakpoint_t *bps;
     int bp_count;
     int bp_cap;
@@ -49,11 +49,9 @@ struct vd_debugger {
     char **args;
     int argc;
 
-    /* ELF 符号（排序，便于二分查找） */
+    /* 符号与行号（后端填充） */
     vd_symbol_t *symbols;
     int symbol_count;
-
-    /* DWARF 行号表 */
     vd_line_entry_t *lines;
     int line_count;
 
@@ -61,39 +59,50 @@ struct vd_debugger {
     int stop_signal;
     unsigned long stop_addr;
 
-    unsigned long load_base;  /* PIE 加载基址（非 PIE 为 0） */
+    /* 加载基址（POSIX: PIE 基址；Windows: PE 映像基址） */
+    unsigned long load_base;
+
+#ifdef VD_WINDOWS
+    HANDLE h_process;        /* 被调试进程句柄 */
+    HANDLE h_thread;         /* 当前线程句柄 */
+    DWORD  process_id;
+    DWORD  thread_id;
+    void  *debug_event;      /* DEBUG_EVENT 缓存 */
+#else
+    int aux;                 /* POSIX 预留 */
+#endif
 };
 
-/* ---- src/pie.c ---- */
+/* ---- 公共层实现（platform/breakpoint_common.c）---- */
+void vd_bp_common_init(vd_debugger_t *dbg);
+void vd_bp_common_free(vd_debugger_t *dbg);
+int  vd_bp_common_insert(vd_debugger_t *dbg, unsigned long addr, const char *location);
+int  vd_bp_common_remove(vd_debugger_t *dbg, int number);
+vd_breakpoint_t *vd_bp_common_find_by_addr(vd_debugger_t *dbg, unsigned long addr);
+void vd_bp_restore_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp);
+void vd_bp_insert_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp);
+int  vd_bp_activate_all(vd_debugger_t *dbg);
+int  vd_bp_disable_all(vd_debugger_t *dbg);
+
+/* ---- 平台后端实现：内存字读写 ---- */
+int vd_platform_read_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long *word);
+int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long word);
+
+/* ---- 符号 / 行号后端 ---- */
+int  vd_sym_load(vd_debugger_t *dbg);
+void vd_sym_free(vd_debugger_t *dbg);
+unsigned long vd_sym_lookup(const vd_debugger_t *dbg, const char *name);
+int  vd_sym_by_addr(const vd_debugger_t *dbg, unsigned long rel, char *buf, size_t len);
+int  vd_lines_load(vd_debugger_t *dbg);
+void vd_lines_free(vd_debugger_t *dbg);
+int  vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel,
+                     char *file, size_t file_len, int *line);
+unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int line);
+
+/* ---- POSIX: PIE 基址 ---- */
 unsigned long vd_get_load_base(pid_t pid, const char *path);
 
-/* ---- src/elf_info.c ---- */
-int vd_elf_load(vd_debugger_t *dbg);
-void vd_elf_free(vd_debugger_t *dbg);
-unsigned long vd_elf_lookup_symbol(const vd_debugger_t *dbg, const char *name);
-int vd_elf_lookup_by_addr(const vd_debugger_t *dbg, unsigned long addr,
-                          char *buf, size_t len);
-
-/* ---- src/dwarf_info.c ---- */
-int vd_dwarf_load(vd_debugger_t *dbg);
-void vd_dwarf_free(vd_debugger_t *dbg);
-int vd_dwarf_addr_to_line(const vd_debugger_t *dbg, unsigned long addr,
-                          char *file, size_t file_len, int *line);
-unsigned long vd_dwarf_line_to_addr(const vd_debugger_t *dbg,
-                                    const char *file, int line);
-
-/* ---- src/breakpoint.c ---- */
-int vd_bp_init(vd_debugger_t *dbg);
-void vd_bp_free(vd_debugger_t *dbg);
-int vd_bp_insert(vd_debugger_t *dbg, unsigned long addr, const char *location);
-int vd_bp_remove(vd_debugger_t *dbg, int number);
-vd_breakpoint_t *vd_bp_find_by_addr(vd_debugger_t *dbg, unsigned long addr);
-int vd_bp_enable_all(vd_debugger_t *dbg);
-int vd_bp_disable_all(vd_debugger_t *dbg);
-int vd_bp_activate_all(vd_debugger_t *dbg);   /* 进程启动后把断点写入内存 */
-int vd_bp_restore_all(vd_debugger_t *dbg);
-
-/* ---- 工具函数 ---- */
+/* ---- 工具 ---- */
 void *vd_xmalloc(size_t n);
 void *vd_xrealloc(void *p, size_t n);
 char *vd_xstrdup(const char *s);

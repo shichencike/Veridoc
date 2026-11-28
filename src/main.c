@@ -11,8 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <readline/readline.h>
-#include <readline/history.h>
+
+#ifndef VD_NO_READLINE
+#  include <readline/readline.h>
+#  include <readline/history.h>
+#endif
 
 #define COLOR_RESET  "\033[0m"
 #define COLOR_GREEN  "\033[32m"
@@ -290,9 +293,10 @@ static void dispatch(char *line)
 }
 
 /* ------------------------------------------------------------------ */
-/* Tab 补全                                                            */
+/* Tab 补全（仅 readline 可用时）                                      */
 /* ------------------------------------------------------------------ */
 
+#ifndef VD_NO_READLINE
 static char *cmd_completion(const char *text, int state)
 {
     static int idx;
@@ -314,6 +318,7 @@ static char **cmd_completion_func(const char *text, int start, int end)
     rl_attempted_completion_over = 1;
     return rl_completion_matches(text, cmd_completion);
 }
+#endif /* !VD_NO_READLINE */
 
 /* ------------------------------------------------------------------ */
 
@@ -349,8 +354,8 @@ int main(int argc, char **argv)
     printf(COLOR_BOLD "Veridoc %s" COLOR_RESET " - 输入 " COLOR_CYAN "help" COLOR_RESET
            " 查看命令，" COLOR_CYAN "quit" COLOR_RESET " 退出\n\n", vd_version());
 
+#ifndef VD_NO_READLINE
     rl_attempted_completion_function = cmd_completion_func;
-
     char *line = NULL;
     while ((line = readline("veridoc> ")) != NULL) {
         if (*line) add_history(line);
@@ -361,6 +366,18 @@ int main(int argc, char **argv)
         dispatch(line);
         free(line);
     }
+#else
+    /* 无 readline（Windows / Termux 精简构建）：用 fgets 提供基本交互 */
+    char input[1024];
+    for (;;) {
+        printf("veridoc> ");
+        fflush(stdout);
+        if (!fgets(input, sizeof(input), stdin)) break;
+        input[strcspn(input, "\r\n")] = '\0';
+        if (strcmp(input, "quit") == 0 || strcmp(input, "q") == 0) break;
+        if (*input) dispatch(input);
+    }
+#endif
     printf("\n");
 
     vd_destroy(g_dbg);

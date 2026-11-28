@@ -1,0 +1,421 @@
+/*
+ * backend.c - Windows 调试后端
+ *
+ * 完全基于 Win32 Debug API，不使用 gdb：
+ *   - CreateProcess(DEBUG_PROCESS) 启动被调试进程
+ *   - WaitForDebugEvent / ContinueDebugEvent 接收调试事件
+ *   - GetThreadContext / SetThreadContext 读写寄存器
+ *   - ReadProcessMemory / WriteProcessMemory 读写内存
+ *   - 软件断点用 INT3 (0xCC)，异常 EXCEPTION_BREAKPOINT
+ */
+#include "internal.h"
+
+#include <stdio.h>
+
+/* ------------------------------------------------------------------ */
+/* 平台内存读写                                                        */
+/* ------------------------------------------------------------------ */
+
+int vd_platform_read_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long *word)
+{
+    if (!dbg || !word || !dbg->h_process) return -1;
+    SIZE_T read = 0;
+    unsigned char buf[sizeof(unsigned long)];
+    if (!ReadProcessMemory(dbg->h_process, (LPCVOID)(ULONG_PTR)addr, buf, sizeof(buf), &read))
+        return -1;
+    memcpy(word, buf, sizeof(buf));
+    return 0;
+}
+
+int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long addr, unsigned long word)
+{
+    if (!dbg || !dbg->h_process) return -1;
+    SIZE_T written = 0;
+    unsigned char buf[sizeof(word)];
+    memcpy(buf, &word, sizeof(buf));
+    if (!WriteProcessMemory(dbg->h_process, (LPVOID)(ULONG_PTR)addr, buf, sizeof(buf), &written))
+        return -1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 生命周期                                                            */
+/* ------------------------------------------------------------------ */
+
+vd_debugger_t *vd_create(void)
+{
+    vd_debugger_t *dbg = vd_xmalloc(sizeof(*dbg));
+    memset(dbg, 0, sizeof(*dbg));
+    dbg->pid = -1;
+    dbg->h_process = INVALID_HANDLE_VALUE;
+    dbg->h_thread = INVALID_HANDLE_VALUE;
+    dbg->debug_event = vd_xmalloc(sizeof(DEBUG_EVENT));
+    memset(dbg->debug_event, 0, sizeof(DEBUG_EVENT));
+    vd_bp_common_init(dbg);
+    return dbg;
+}
+
+void vd_destroy(vd_debugger_t *dbg)
+{
+    if (!dbg) return;
+    if (dbg->running) vd_kill(dbg);
+    for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
+    free(dbg->args);
+    vd_bp_common_free(dbg);
+    vd_sym_free(dbg);
+    vd_lines_free(dbg);
+    free(dbg->path);
+    free(dbg->debug_event);
+    free(dbg);
+}
+
+vd_status_t vd_load(vd_debugger_t *dbg, const char *path)
+{
+    if (!dbg || !path) return VD_ERR_INVAL;
+    free(dbg->path);
+    dbg->path = vd_path_absolute(path);
+
+    vd_sym_free(dbg);
+    vd_lines_free(dbg);
+    dbg->initialized = 0;
+
+    if (vd_sym_load(dbg) != 0)
+        fprintf(stderr, "veridoc: 警告: 无法解析 PE 符号表\n");
+    dbg->initialized = 1;
+    return VD_OK;
+}
+
+vd_status_t vd_set_args(vd_debugger_t *dbg, char *const argv[])
+{
+    if (!dbg) return VD_ERR_INVAL;
+    for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
+    free(dbg->args);
+    dbg->args = NULL;
+    dbg->argc = 0;
+    if (!argv || !argv[0]) return VD_OK;
+    dbg->argc = 1;
+    while (argv[dbg->argc]) ++dbg->argc;
+    dbg->args = vd_xmalloc(sizeof(char *) * (dbg->argc + 1));
+    dbg->args[0] = vd_xstrdup(dbg->path ? dbg->path : argv[0]);
+    for (int i = 1; i < dbg->argc; ++i) dbg->args[i] = vd_xstrdup(argv[i]);
+    dbg->args[dbg->argc] = NULL;
+    return VD_OK;
+}
+
+/* 构造命令行字符串 */
+static char *build_cmdline(vd_debugger_t *dbg)
+{
+    size_t cap = 4096, len = 0;
+    char *cmd = vd_xmalloc(cap);
+    cmd[0] = '"'; len = 1;
+    strcpy(cmd + len, dbg->path); len += strlen(dbg->path);
+    cmd[len++] = '"';
+    for (int i = 1; i < dbg->argc; ++i) {
+        if (len + strlen(dbg->args[i]) + 4 > cap) break;
+        cmd[len++] = ' ';
+        if (strchr(dbg->args[i], ' ')) {
+            cmd[len++] = '"';
+            strcpy(cmd + len, dbg->args[i]); len += strlen(dbg->args[i]);
+            cmd[len++] = '"';
+        } else {
+            strcpy(cmd + len, dbg->args[i]); len += strlen(dbg->args[i]);
+        }
+    }
+    cmd[len] = '\0';
+    return cmd;
+}
+
+vd_status_t vd_run(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->initialized || !dbg->path) return VD_ERR_STATE;
+
+    char *cmdline = build_cmdline(dbg);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+
+    BOOL ok = CreateProcessA(
+        NULL, cmdline, NULL, NULL, FALSE,
+        DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS,
+        NULL, NULL, &si, &pi);
+    free(cmdline);
+
+    if (!ok) { fprintf(stderr, "veridoc: CreateProcess 失败 (%lu)\n", GetLastError()); return VD_ERR_SYSCALL; }
+
+    dbg->h_process = pi.hProcess;
+    dbg->h_thread = pi.hThread;
+    dbg->process_id = pi.dwProcessId;
+    dbg->thread_id = pi.dwThreadId;
+    dbg->pid = pi.dwProcessId;
+    dbg->running = 1;
+
+    /* 等待初始断点（系统在每个进程启动时会下 INT3） */
+    vd_wait(dbg);
+
+    /* 获取映像基址并激活断点 */
+    dbg->load_base = 0;
+    DEBUG_EVENT *ev = (DEBUG_EVENT *)dbg->debug_event;
+    if (ev->dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
+        dbg->load_base = (unsigned long)(ULONG_PTR)ev->u.CreateProcessInfo.lpBaseOfImage;
+    }
+    vd_bp_activate_all(dbg);
+    return VD_OK;
+}
+
+vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
+{
+    if (!dbg || pid <= 0) return VD_ERR_INVAL;
+    if (!DebugActiveProcess((DWORD)pid)) return VD_ERR_SYSCALL;
+    dbg->process_id = (DWORD)pid;
+    dbg->pid = pid;
+    dbg->h_process = OpenProcess(PROCESS_ALL_ACCESS, FALSE, (DWORD)pid);
+    dbg->running = 1;
+    vd_wait(dbg);
+    /* 附加后获取映像基址 */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (dbg->h_process && VirtualQueryEx(dbg->h_process, NULL, &mbi, sizeof(mbi)))
+        dbg->load_base = (unsigned long)(ULONG_PTR)mbi.AllocationBase;
+    vd_bp_activate_all(dbg);
+    return VD_OK;
+}
+
+/* 设置/清除单步标志 */
+static void set_single_step(vd_debugger_t *dbg, int on)
+{
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return;
+    if (on) ctx.EFlags |= 0x100;
+    else ctx.EFlags &= ~0x100u;
+    SetThreadContext(dbg->h_thread, &ctx);
+}
+
+static unsigned long long get_reg_hex(const CONTEXT *ctx, const char *name)
+{
+#define R(n) if (strcmp(name, #n) == 0) return ctx->n
+    R(Rax); R(Rbx); R(Rcx); R(Rdx); R(Rsi); R(Rdi); R(Rbp); R(Rsp);
+    R(R8); R(R9); R(R10); R(R11); R(R12); R(R13); R(R14); R(R15); R(Rip);
+#undef R
+    return 0;
+}
+
+/* 等待一个调试事件并处理断点命中；返回停止原因码 */
+int vd_wait(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+
+    DEBUG_EVENT *ev = (DEBUG_EVENT *)dbg->debug_event;
+    for (;;) {
+        memset(ev, 0, sizeof(DEBUG_EVENT));
+        if (!WaitForDebugEvent((DEBUG_EVENT *)ev, INFINITE)) {
+            dbg->running = 0;
+            return VD_ERR_SYSCALL;
+        }
+
+        switch (ev->dwDebugEventCode) {
+        case EXCEPTION_DEBUG_EVENT: {
+            DWORD code = ev->u.Exception.ExceptionRecord.ExceptionCode;
+            if (code == EXCEPTION_BREAKPOINT) {
+                /* 获取发生异常的线程上下文 */
+                HANDLE hThread = OpenThread(THREAD_ALL_ACCESS, FALSE, ev->dwThreadId);
+                if (hThread) {
+                    CONTEXT ctx;
+                    memset(&ctx, 0, sizeof(ctx));
+                    ctx.ContextFlags = CONTEXT_FULL;
+                    GetThreadContext(hThread, &ctx);
+                    unsigned long bp_addr = (unsigned long)ctx.Rip - 1;
+                    vd_breakpoint_t *bp = vd_bp_common_find_by_addr(dbg, bp_addr);
+                    if (bp) {
+                        bp->hit_count++;
+                        /* 恢复原字节，回退 RIP */
+                        vd_bp_restore_byte(dbg, bp);
+                        ctx.Rip = bp_addr;
+                        SetThreadContext(hThread, &ctx);
+                        dbg->h_thread = hThread;
+                        dbg->stop_addr = bp_addr;
+                        dbg->stop_signal = 5; /* SIGTRAP 等价 */
+                        ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+                        return dbg->stop_signal;
+                    }
+                    CloseHandle(hThread);
+                }
+                /* 系统初始断点：直接继续 */
+                ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+                continue;
+            }
+            /* 其他异常（访问违规等）：交给应用，若未处理则继续 */
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+            continue;
+        }
+        case CREATE_THREAD_DEBUG_EVENT:
+        case LOAD_DLL_DEBUG_EVENT:
+        case UNLOAD_DLL_DEBUG_EVENT:
+        case OUTPUT_DEBUG_STRING_EVENT:
+        case 10: /* RIP_INFO */
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+            continue;
+        case EXIT_THREAD_DEBUG_EVENT:
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+            continue;
+        case EXIT_PROCESS_DEBUG_EVENT:
+            dbg->running = 0;
+            dbg->stop_signal = 0;
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+            return 0;
+        case CREATE_PROCESS_DEBUG_EVENT:
+            dbg->h_process = ev->u.CreateProcessInfo.hProcess;
+            dbg->h_thread = ev->u.CreateProcessInfo.hThread;
+            dbg->load_base = (unsigned long)(ULONG_PTR)ev->u.CreateProcessInfo.lpBaseOfImage;
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+            continue;
+        default:
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+            continue;
+        }
+    }
+}
+
+/* 继续执行（越过当前断点） */
+vd_status_t vd_continue(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+
+    /* 若停在断点处：单步越过再重新插入 */
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (GetThreadContext(dbg->h_thread, &ctx)) {
+        vd_breakpoint_t *bp = vd_bp_common_find_by_addr(dbg, (unsigned long)ctx.Rip);
+        if (bp) {
+            vd_bp_restore_byte(dbg, bp);
+            set_single_step(dbg, 1);
+            ContinueDebugEvent(dbg->process_id, dbg->thread_id, DBG_CONTINUE);
+            vd_wait(dbg);  /* 消费单步异常 */
+            set_single_step(dbg, 0);
+            vd_bp_insert_byte(dbg, bp);
+        }
+    }
+
+    if (!ContinueDebugEvent(dbg->process_id, dbg->thread_id, DBG_CONTINUE))
+        return VD_ERR_SYSCALL;
+    vd_wait(dbg);
+    return VD_OK;
+}
+
+/* 单步：设置 TF，继续，消费单步异常 */
+static vd_status_t vd_step_internal(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
+
+    vd_breakpoint_t *bp = vd_bp_common_find_by_addr(dbg, (unsigned long)ctx.Rip);
+    if (bp) vd_bp_restore_byte(dbg, bp);
+
+    set_single_step(dbg, 1);
+    ContinueDebugEvent(dbg->process_id, dbg->thread_id, DBG_CONTINUE);
+    vd_wait(dbg);
+    set_single_step(dbg, 0);
+    if (bp) vd_bp_insert_byte(dbg, bp);
+    return VD_OK;
+}
+
+vd_status_t vd_step(vd_debugger_t *dbg) { return vd_step_internal(dbg); }
+vd_status_t vd_next(vd_debugger_t *dbg) { return vd_step_internal(dbg); }
+
+vd_status_t vd_finish(vd_debugger_t *dbg)
+{
+    /* Windows 简化实现：单步到返回（通过多次 step） */
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+    return vd_step_internal(dbg);
+}
+
+vd_status_t vd_kill(vd_debugger_t *dbg)
+{
+    if (!dbg || dbg->pid <= 0) return VD_ERR_INVAL;
+    if (dbg->h_process && dbg->h_process != INVALID_HANDLE_VALUE) {
+        TerminateProcess(dbg->h_process, 1);
+        CloseHandle(dbg->h_process);
+        if (dbg->h_thread && dbg->h_thread != INVALID_HANDLE_VALUE)
+            CloseHandle(dbg->h_thread);
+    } else {
+        DebugActiveProcessStop((DWORD)dbg->pid);
+    }
+    dbg->running = 0;
+    dbg->pid = -1;
+    dbg->h_process = INVALID_HANDLE_VALUE;
+    dbg->h_thread = INVALID_HANDLE_VALUE;
+    return VD_OK;
+}
+
+int vd_is_running(const vd_debugger_t *dbg) { return dbg ? dbg->running : 0; }
+pid_t vd_pid(const vd_debugger_t *dbg) { return dbg ? (pid_t)dbg->pid : -1; }
+
+/* ------------------------------------------------------------------ */
+/* 寄存器                                                              */
+/* ------------------------------------------------------------------ */
+
+vd_status_t vd_get_regs(const vd_debugger_t *dbg, vd_regs_t *regs)
+{
+    if (!dbg || !regs || !dbg->h_thread) return VD_ERR_INVAL;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
+
+    regs->rax = ctx.Rax; regs->rbx = ctx.Rbx; regs->rcx = ctx.Rcx; regs->rdx = ctx.Rdx;
+    regs->rsi = ctx.Rsi; regs->rdi = ctx.Rdi; regs->rbp = ctx.Rbp; regs->rsp = ctx.Rsp;
+    regs->r8 = ctx.R8; regs->r9 = ctx.R9; regs->r10 = ctx.R10; regs->r11 = ctx.R11;
+    regs->r12 = ctx.R12; regs->r13 = ctx.R13; regs->r14 = ctx.R14; regs->r15 = ctx.R15;
+    regs->rip = ctx.Rip;
+    regs->eflags = ctx.EFlags;
+    regs->cs = regs->ss = regs->ds = regs->es = regs->fs = regs->gs = 0;
+    regs->fs_base = regs->gs_base = 0;
+    regs->orig_rax = 0;
+    return VD_OK;
+}
+
+vd_status_t vd_set_reg(vd_debugger_t *dbg, const char *name, unsigned long long value)
+{
+    if (!dbg || !name || !dbg->h_thread) return VD_ERR_INVAL;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
+
+#define SET(n) else if (strcmp(name, #n) == 0) ctx.n = value
+    if (0) ;
+    SET(Rax); SET(Rbx); SET(Rcx); SET(Rdx); SET(Rsi); SET(Rdi);
+    SET(Rbp); SET(Rsp); SET(R8); SET(R9); SET(R10); SET(R11);
+    SET(R12); SET(R13); SET(R14); SET(R15); SET(Rip);
+    else return VD_ERR_NOTFOUND;
+#undef SET
+
+    if (!SetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
+    return VD_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* 内存                                                                */
+/* ------------------------------------------------------------------ */
+
+vd_status_t vd_read_mem(const vd_debugger_t *dbg, unsigned long addr,
+                        void *buf, size_t len)
+{
+    if (!dbg || !buf || !dbg->h_process) return VD_ERR_INVAL;
+    SIZE_T read = 0;
+    return ReadProcessMemory(dbg->h_process, (LPCVOID)(ULONG_PTR)addr, buf, len, &read) ? VD_OK : VD_ERR_SYSCALL;
+}
+
+vd_status_t vd_write_mem(vd_debugger_t *dbg, unsigned long addr,
+                         const void *buf, size_t len)
+{
+    if (!dbg || !buf || !dbg->h_process) return VD_ERR_INVAL;
+    SIZE_T written = 0;
+    return WriteProcessMemory(dbg->h_process, (LPVOID)(ULONG_PTR)addr, buf, len, &written) ? VD_OK : VD_ERR_SYSCALL;
+}

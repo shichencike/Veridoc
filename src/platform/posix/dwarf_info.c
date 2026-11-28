@@ -7,6 +7,7 @@
 #include "internal.h"
 
 #include <fcntl.h>
+#include <libdwarf/libdwarf.h>
 #include <unistd.h>
 
 static int cmp_line(const void *a, const void *b)
@@ -31,7 +32,7 @@ static void add_line(vd_debugger_t *dbg, unsigned long addr, const char *file, i
     ++dbg->line_count;
 }
 
-int vd_dwarf_load(vd_debugger_t *dbg)
+int vd_lines_load(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->path) return -1;
 
@@ -79,7 +80,7 @@ int vd_dwarf_load(vd_debugger_t *dbg)
     return dbg->line_count > 0 ? 0 : -1;
 }
 
-void vd_dwarf_free(vd_debugger_t *dbg)
+void vd_lines_free(vd_debugger_t *dbg)
 {
     if (!dbg) return;
     for (int i = 0; i < dbg->line_count; ++i) free(dbg->lines[i].file);
@@ -88,7 +89,7 @@ void vd_dwarf_free(vd_debugger_t *dbg)
     dbg->line_count = 0;
 }
 
-int vd_dwarf_addr_to_line(const vd_debugger_t *dbg, unsigned long addr,
+int vd_line_by_addr(const vd_debugger_t *dbg, unsigned long addr,
                           char *file, size_t file_len, int *line)
 {
     if (!dbg || !file || !line || dbg->line_count == 0) return -1;
@@ -105,7 +106,7 @@ int vd_dwarf_addr_to_line(const vd_debugger_t *dbg, unsigned long addr,
     return 0;
 }
 
-unsigned long vd_dwarf_line_to_addr(const vd_debugger_t *dbg,
+unsigned long vd_addr_by_line(const vd_debugger_t *dbg,
                                     const char *file, int line)
 {
     if (!dbg || !file || line <= 0) return 0;

@@ -2,7 +2,11 @@
 
 > 更符合人类的原生调试器，文档更精确。
 
-Veridoc 是一个**用纯 C 编写、基于 Linux ptrace 的调试器**——**完全不依赖 gdb**。
+Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调试器**：
+
+- **Linux / Termux(Android)**：基于 `ptrace` + ELF + DWARF 后端
+- **Windows**：基于 Win32 Debug API + PE 后端
+
 它提供贴近人类表达的命令、干净的结构化输出，以及每条命令的精确内建文档。
 
 ## 名字由来
@@ -13,25 +17,65 @@ Veridoc 是一个**用纯 C 编写、基于 Linux ptrace 的调试器**——**�
 
 ## 核心特性
 
-- **原生实现**：直接调用 `ptrace`，不 fork/exec gdb，不解析 gdb 输出
+- **跨平台**：平台抽象层 + 两套原生后端（POSIX ptrace / Windows Debug API），CMake 统一构建
+- **完全原生**：不 fork/exec gdb，不解析任何外部调试器输出
 - **软件断点**：INT3（0xCC）机制，支持函数名 / 十六进制地址 / 文件:行号三种定位
-- **PIE 支持**：自动解析 `/proc/<pid>/maps` 计算加载基址，兼容现代编译器的默认 PIE 输出
-- **源码级定位**：通过 libdwarf 解析 DWARF 行号表，地址精确映射到 `文件:行号`
+- **PIE / ASLR 支持**：自动计算加载基址（POSIX 读 `/proc/<pid>/maps`，Windows 读 PE 映像基址）
+- **源码级定位**：POSIX 端通过 libdwarf 解析 DWARF 行号表（Termux 无 libdwarf 时自动降级）
 - **调用栈回溯**：基于帧指针链，显示层级、地址、函数名与源码位置
-- **反汇编**：基于 binutils libopcodes，逐条指令带地址输出
+- **统一反汇编**：基于 Capstone，三平台一致，逐条指令带地址输出
 - **精确文档**：`help <命令>` 给出用法、说明与示例，与实际实现逐一对应
-- **Tab 补全**：命令名自动补全
+- **Tab 补全**：readline 可用时自动补全命令（Windows/精简环境用 fgets 交互）
 
-## 构建
+## 构建（三平台）
 
-依赖：`libdwarf-dev`、`libelf-dev`、`binutils-dev`、`libreadline`。
+统一使用 **CMake**。依赖：`libelf-dev`、`libdwarf-dev`（可选）、`libcapstone-dev`、`libreadline-dev`（可选）。
+
+### Linux
 
 ```bash
-sudo apt-get install -y libdwarf-dev libelf-dev binutils-dev libreadline-dev
-make
+sudo apt-get install -y cmake libelf-dev libdwarf-dev libcapstone-dev libreadline-dev
+cmake -S . -B build && cmake --build build -j4
+./build/veridoc examples/demo
 ```
 
-生成可执行文件 `./veridoc`。
+缺少 libdwarf 时会自动降级为无源码行号模式（断点/反汇编/符号仍可用）。
+
+### Termux (Android)
+
+```bash
+pkg install -y clang cmake make libelf libcapstone
+bash scripts/build-termux.sh
+./build-termux/veridoc examples/demo
+```
+
+脚本默认关闭 DWARF 以适配 Termux 依赖情况；若已安装 libdwarf 可开启。
+注意：部分 Android 设备的 seccomp/SELinux 可能限制 ptrace，需设备允许调试。
+
+### Windows
+
+方式一，在 Windows 上原生构建（MSVC 或 MinGW）：
+
+```bat
+cmake -S . -B build && cmake --build build --config Release
+```
+
+方式二，在 Linux 上交叉编译（需 mingw-w64）：
+
+```bash
+bash scripts/build-windows.sh --cross
+# 产物: build-win/veridoc.exe
+```
+
+Windows 后端使用 `CreateProcess(DEBUG_PROCESS)` + `WaitForDebugEvent` + `GetThreadContext`，
+与 POSIX 后端提供完全相同的命令接口。
+
+### 构建选项
+
+| 选项 | 说明 |
+|---|---|
+| `VD_WITH_DWARF=OFF` | 关闭 DWARF（Termux 精简构建） |
+| `VD_STATIC=ON` | 尽量静态链接（Linux） |
 
 ## 使用
 
@@ -112,16 +156,38 @@ vd_destroy(dbg);
 
 ## 实现结构
 
-| 文件 | 职责 |
-|---|---|
-| `src/debugger.c` | ptrace 进程控制、寄存器/内存访问、断点命中处理 |
-| `src/breakpoint.c` | 软件断点插入/移除/激活 |
-| `src/elf_info.c` | ELF 符号表解析 |
-| `src/dwarf_info.c` | DWARF 行号表解析 |
-| `src/pie.c` | PIE 加载基址解析 |
-| `src/api.c` | 公共 API、调用栈、反汇编、表达式求值 |
-| `src/docs.c` | 精确内建文档 |
-| `src/main.c` | 交互式 CLI |
+```
+include/veridoc.h          统一公共 API（平台无关）
+src/
+├── api.c                  公共 API、调用栈、表达式求值
+├── docs.c / docs.h        精确内建文档
+├── main.c                 交互式 CLI（readline / fgets）
+├── util.c                 通用工具
+└── platform/
+    ├── breakpoint_common.c 断点管理公共逻辑
+    ├── disasm_capstone.c   Capstone 统一反汇编
+    ├── posix/              Linux / Termux 后端
+    │   ├── backend.c       ptrace 进程控制、寄存器、内存
+    │   ├── elf_info.c      ELF 符号解析
+    │   ├── dwarf_info.c    DWARF 行号解析
+    │   ├── dwarf_stub.c    无 DWARF 降级桩
+    │   └── pie.c           PIE 加载基址
+    └── windows/            Windows 后端
+        ├── backend.c       Win32 Debug API 进程控制
+        └── pe_info.c       PE/COFF 符号解析
+```
+
+两套后端实现同一份 `veridoc.h` 接口，公共层无需感知平台差异。
+
+### 平台能力对照
+
+| 能力 | Linux | Termux | Windows |
+|---|---|---|---|
+| 断点 / 单步 / 继续 | ✓ | ✓ | ✓ |
+| 寄存器 / 内存 / 反汇编 | ✓ | ✓ | ✓ |
+| 符号名解析 | ✓ (ELF) | ✓ (ELF) | ✓ (PE) |
+| 源码行号 | ✓ (DWARF) | 可选 | 规划中 |
+| 命令行补全 | ✓ (readline) | ✓ | ✗ (fgets) |
 
 ## 许可证
 

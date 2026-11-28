@@ -7,8 +7,11 @@ Thumbs.db
 
 # 构建产物
 build/
+build-*/
 *.o
 *.d
+*.obj
+*.exe
 /veridoc
 /examples/demo
 

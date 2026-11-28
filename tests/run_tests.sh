@@ -20,8 +20,11 @@ check() {
     fi
 }
 
-echo "编译..."
-make -s all examples/demo || exit 1
+echo "编译（CMake）..."
+cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release >/dev/null || exit 1
+cmake --build build-cmake -j4 >/dev/null || exit 1
+cp build-cmake/veridoc ./veridoc
+gcc -g -O0 -o examples/demo examples/demo.c || exit 1
 
 echo ""
 echo "[测试 1] 断点命中与源码定位"

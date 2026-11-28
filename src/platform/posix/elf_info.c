@@ -18,7 +18,7 @@ static int cmp_symbol(const void *a, const void *b)
     return 0;
 }
 
-int vd_elf_load(vd_debugger_t *dbg)
+int vd_sym_load(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->path) return -1;
 
@@ -98,7 +98,7 @@ int vd_elf_load(vd_debugger_t *dbg)
     return 0;
 }
 
-void vd_elf_free(vd_debugger_t *dbg)
+void vd_sym_free(vd_debugger_t *dbg)
 {
     if (!dbg) return;
     for (int i = 0; i < dbg->symbol_count; ++i) free(dbg->symbols[i].name);
@@ -107,7 +107,7 @@ void vd_elf_free(vd_debugger_t *dbg)
     dbg->symbol_count = 0;
 }
 
-unsigned long vd_elf_lookup_symbol(const vd_debugger_t *dbg, const char *name)
+unsigned long vd_sym_lookup(const vd_debugger_t *dbg, const char *name)
 {
     if (!dbg || !name) return 0;
     for (int i = 0; i < dbg->symbol_count; ++i)
@@ -116,7 +116,7 @@ unsigned long vd_elf_lookup_symbol(const vd_debugger_t *dbg, const char *name)
     return 0;
 }
 
-int vd_elf_lookup_by_addr(const vd_debugger_t *dbg, unsigned long addr,
+int vd_sym_by_addr(const vd_debugger_t *dbg, unsigned long addr,
                           char *buf, size_t len)
 {
     if (!dbg || !buf || len == 0) return -1;
