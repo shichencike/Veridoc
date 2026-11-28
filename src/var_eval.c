@@ -1,0 +1,402 @@
+/*
+ * var_eval.c - DWARF 变量求值（公共层，三平台共用）
+ *
+ * 输入是后端在加载阶段解码缓存的纯数据（函数/变量/CFA 规则），
+ * 运行时按当前 PC 定位函数与变量，执行 DWARF location 表达式栈，
+ * 从被调试进程读取内存，并按 DWARF 类型编码格式化输出。
+ */
+#include "internal.h"
+
+#include <inttypes.h>
+
+#define VD_STACK_MAX 64
+
+/* DWARF x86-64 寄存器号 -> vd_regs_t 字段 */
+static int reg_value(const vd_regs_t *r, int dwarf_reg, unsigned long long *out)
+{
+    switch (dwarf_reg) {
+    case 0:  *out = r->rax; return 0;
+    case 1:  *out = r->rdx; return 0;
+    case 2:  *out = r->rcx; return 0;
+    case 3:  *out = r->rbx; return 0;
+    case 4:  *out = r->rsi; return 0;
+    case 5:  *out = r->rdi; return 0;
+    case 6:  *out = r->rbp; return 0;
+    case 7:  *out = r->rsp; return 0;
+    case 8:  *out = r->r8;  return 0;
+    case 9:  *out = r->r9;  return 0;
+    case 10: *out = r->r10; return 0;
+    case 11: *out = r->r11; return 0;
+    case 12: *out = r->r12; return 0;
+    case 13: *out = r->r13; return 0;
+    case 14: *out = r->r14; return 0;
+    case 15: *out = r->r15; return 0;
+    case 16: *out = r->rip; return 0;
+    default: return -1;
+    }
+}
+
+/* ---- CFI 解释器所需的 LEB128 解码 ---- */
+static unsigned long long cfi_uleb(const unsigned char *p, size_t len, size_t *i)
+{
+    unsigned long long v = 0;
+    int shift = 0;
+    while (*i < len && shift < 64) {
+        unsigned char b = p[(*i)++];
+        v |= (unsigned long long)(b & 0x7f) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7;
+    }
+    return v;
+}
+
+static long long cfi_sleb(const unsigned char *p, size_t len, size_t *i)
+{
+    unsigned long long v = 0;
+    int shift = 0;
+    unsigned char b = 0;
+    while (*i < len && shift < 64) {
+        b = p[(*i)++];
+        v |= (unsigned long long)(b & 0x7f) << shift;
+        shift += 7;
+        if (!(b & 0x80)) break;
+    }
+    if (shift < 64 && (b & 0x40)) v |= ~0ULL << shift;
+    return (long long)v;
+}
+
+/* CFA 规则状态 */
+typedef struct {
+    int reg;             /* CFA 基址寄存器（DWARF 编号） */
+    long long offset;    /* CFA 偏移 */
+} cfa_state_t;
+
+/* 解释一段 CFI 指令流，推进 loc，更新 state；当 loc 超过 target 时停止 */
+static void run_cfi(const unsigned char *ops, size_t len, unsigned long *loc,
+                    unsigned long target, unsigned code_align, long data_align,
+                    cfa_state_t *st)
+{
+    size_t i = 0;
+    while (i < len && *loc <= target) {
+        unsigned char op = ops[i++];
+        unsigned char ext = op & 0xc0;
+        unsigned char low = op & 0x3f;
+
+        if (ext == VD_CFA_advance_loc) {
+            *loc += low * code_align;
+        } else if (ext == VD_CFA_offset) {
+            cfi_uleb(ops, len, &i);   /* 寄存器值规则，CFA 计算不需要 */
+        } else if (ext == VD_CFA_restore) {
+            /* 恢复初始规则：CFI 解释器简化处理，CFA 规则不受影响 */
+        } else {
+            switch (op) {
+            case VD_CFA_set_loc:
+                *loc = (unsigned long)cfi_uleb(ops, len, &i);
+                break;
+            case VD_CFA_advance_loc1:
+                if (i < len) *loc += ops[i++] * code_align;
+                break;
+            case VD_CFA_advance_loc2:
+                if (i + 2 <= len) {
+                    unsigned v = ops[i] | ((unsigned)ops[i+1] << 8);
+                    i += 2; *loc += v * code_align;
+                }
+                break;
+            case VD_CFA_advance_loc4:
+                if (i + 4 <= len) {
+                    unsigned v = 0;
+                    for (int k = 0; k < 4; ++k) v |= (unsigned)ops[i+k] << (8*k);
+                    i += 4; *loc += v * code_align;
+                }
+                break;
+            case VD_CFA_def_cfa: {
+                unsigned long long r = cfi_uleb(ops, len, &i);
+                unsigned long long o = cfi_uleb(ops, len, &i);
+                st->reg = (int)r; st->offset = (long long)o;
+                break;
+            }
+            case VD_CFA_def_cfa_sf: {
+                unsigned long long r = cfi_uleb(ops, len, &i);
+                long long o = cfi_sleb(ops, len, &i);
+                st->reg = (int)r; st->offset = o * data_align;
+                break;
+            }
+            case VD_CFA_def_cfa_register:
+                st->reg = (int)cfi_uleb(ops, len, &i);
+                break;
+            case VD_CFA_def_cfa_offset:
+                st->offset = (long long)cfi_uleb(ops, len, &i);
+                break;
+            case VD_CFA_def_cfa_offset_sf:
+                st->offset = cfi_sleb(ops, len, &i) * data_align;
+                break;
+            case VD_CFA_remember_state:
+            case VD_CFA_restore_state:
+                break;   /* 寄存器规则快照，CFA 计算不依赖 */
+            case VD_CFA_offset_extended:
+                cfi_uleb(ops, len, &i);   /* reg */
+                cfi_uleb(ops, len, &i);   /* offset */
+                break;
+            case VD_CFA_restore_extended:
+                cfi_uleb(ops, len, &i);   /* reg */
+                break;
+            default:
+                /* 未知指令：无法安全跳过，停止解释 */
+                i = len;
+                break;
+            }
+        }
+    }
+}
+
+/* 根据相对 PC 用 CFI 解释出 CFA：CFA = 寄存器值 + 偏移 */
+static long long compute_cfa(const vd_debugger_t *dbg, const vd_regs_t *regs,
+                             unsigned long rel_pc)
+{
+    for (int i = 0; i < dbg->cfi_count; ++i) {
+        vd_cfi_t *c = &dbg->cfis[i];
+        if (rel_pc < c->low_pc || rel_pc >= c->high_pc) continue;
+
+        cfa_state_t st = {6, 16};   /* 默认 x86-64 标准帧 rbp+16 */
+        unsigned long loc = c->low_pc;
+        /* 先执行 CIE 初始指令建立初始规则 */
+        if (c->init_ops && c->init_len)
+            run_cfi(c->init_ops, c->init_len, &loc, c->low_pc,
+                    c->code_align, c->data_align, &st);
+        /* 再执行 FDE 指令，推进到 rel_pc */
+        if (c->fde_ops && c->fde_len)
+            run_cfi(c->fde_ops, c->fde_len, &loc, rel_pc,
+                    c->code_align, c->data_align, &st);
+
+        unsigned long long rv = 0;
+        if (reg_value(regs, st.reg, &rv) == 0)
+            return (long long)rv + st.offset;
+    }
+    /* 未找到 CFI：退回 x86-64 标准帧 */
+    return (long long)regs->rbp + 16;
+}
+
+/* 按当前相对 PC 找包含它的函数 */
+static vd_func_desc_t *find_func(vd_debugger_t *dbg, unsigned long rel_pc)
+{
+    vd_func_desc_t *best = NULL;
+    for (int i = 0; i < dbg->func_count; ++i) {
+        vd_func_desc_t *f = &dbg->funcs[i];
+        if (rel_pc >= f->low && rel_pc < f->high) {
+            if (!best || (f->high - f->low) < (best->high - best->low))
+                best = f;   /* 取最内层/最小的函数 */
+        }
+    }
+    return best;
+}
+
+/* 在函数内按名字找变量（优先匹配当前作用域） */
+static vd_var_desc_t *find_var(vd_func_desc_t *f, const char *name,
+                               unsigned long rel_pc)
+{
+    vd_var_desc_t *fallback = NULL;
+    for (int i = 0; i < f->var_count; ++i) {
+        vd_var_desc_t *v = &f->vars[i];
+        if (strcmp(v->name, name) != 0) continue;
+        if (v->scope_low == 0 && v->scope_high == 0) {
+            if (!fallback) fallback = v;
+            continue;
+        }
+        if (rel_pc >= v->scope_low && rel_pc < v->scope_high)
+            return v;
+        if (!fallback) fallback = v;
+    }
+    return fallback;
+}
+
+/* 从进程内存按字节数与编码读出一个整数（小端） */
+static unsigned long long read_int(const vd_debugger_t *dbg,
+                                   unsigned long long addr, size_t sz, int sgn)
+{
+    unsigned char buf[16] = {0};
+    if (sz == 0 || sz > sizeof(buf)) return 0;
+    if (vd_read_mem(dbg, (unsigned long)addr, buf, sz) != VD_OK) return 0;
+
+    unsigned long long u = 0;
+    for (size_t i = 0; i < sz; ++i) u |= (unsigned long long)buf[i] << (8 * i);
+    if (!sgn) return u;
+    if (sz < 8) {
+        unsigned long long mask = (1ULL << (sz * 8)) - 1;
+        if (u & (1ULL << (sz * 8 - 1))) u |= ~mask;   /* 符号扩展 */
+    }
+    return u;
+}
+
+/* 执行 location 表达式，输出结果描述 */
+typedef struct {
+    int has_result;
+    int is_value;           /* 栈顶直接是值（VD_OP_stack_value），否则是地址 */
+    unsigned long long value;
+} eval_result_t;
+
+static int eval_expr(const vd_debugger_t *dbg, const vd_regs_t *regs,
+                     const vd_var_desc_t *var, unsigned long rel_pc,
+                     eval_result_t *res)
+{
+    unsigned long long stack[VD_STACK_MAX];
+    int sp = 0;
+    long long cfa = compute_cfa(dbg, regs, rel_pc);
+    memset(res, 0, sizeof(*res));
+
+#define PUSH(v) do { if (sp < VD_STACK_MAX) stack[sp++] = (unsigned long long)(v); } while (0)
+#define POP(v)  do { if (sp <= 0) return -1; (v) = stack[--sp]; } while (0)
+
+    for (int i = 0; i < var->op_count; ++i) {
+        unsigned char op = var->ops[i].op;
+        long long num = var->ops[i].num;
+
+        if (op >= VD_OP_lit0 && op <= VD_OP_lit31) {
+            PUSH(op - VD_OP_lit0);
+        } else if (op >= VD_OP_reg0 && op <= VD_OP_reg31) {
+            unsigned long long rv = 0;
+            if (reg_value(regs, op - VD_OP_reg0, &rv) != 0) return -1;
+            res->has_result = 1;
+            res->is_value = 1;
+            res->value = rv;
+            return 0;   /* 寄存器位置直接结束 */
+        } else if (op >= VD_OP_breg0 && op <= VD_OP_breg31) {
+            unsigned long long rv = 0;
+            if (reg_value(regs, op - VD_OP_breg0, &rv) != 0) return -1;
+            PUSH((long long)rv + num);
+        } else {
+            switch (op) {
+            case VD_OP_addr:
+                PUSH((unsigned long long)num + dbg->load_base);
+                break;
+            case VD_OP_call_frame_cfa:
+                PUSH(cfa);
+                break;
+            case VD_OP_fbreg:
+                PUSH(cfa + num);
+                break;
+            case VD_OP_const1u: case VD_OP_const2u: case VD_OP_const4u:
+            case VD_OP_const8u: case VD_OP_constu:
+            case VD_OP_plus_uconst:
+                PUSH(num);
+                break;
+            case VD_OP_const1s: case VD_OP_const2s: case VD_OP_const4s:
+            case VD_OP_const8s: case VD_OP_consts:
+                PUSH(num);
+                break;
+            case VD_OP_deref: {
+                unsigned long long a; POP(a);
+                PUSH(read_int(dbg, a, sizeof(void *), 0));
+                break;
+            }
+            case VD_OP_deref_size: {
+                unsigned long long a; POP(a);
+                PUSH(read_int(dbg, a, (size_t)num, 0));
+                break;
+            }
+            case VD_OP_plus: {
+                unsigned long long b, a; POP(b); POP(a); PUSH(a + b); break;
+            }
+            case VD_OP_minus: {
+                unsigned long long b, a; POP(b); POP(a); PUSH(a - b); break;
+            }
+            case VD_OP_mul: {
+                unsigned long long b, a; POP(b); POP(a); PUSH(a * b); break;
+            }
+            case VD_OP_neg: {
+                unsigned long long a; POP(a); PUSH(0 - a); break;
+            }
+            case VD_OP_stack_value:
+                res->is_value = 1;
+                break;
+            default:
+                /* 暂不支持的操作码 */
+                return -1;
+            }
+        }
+    }
+
+    if (sp <= 0) return -1;
+    res->has_result = 1;
+    res->value = stack[sp - 1];
+    return 0;
+
+#undef PUSH
+#undef POP
+}
+
+/* 按类型编码把原始值格式化为字符串 */
+static char *format_value(int encoding, unsigned long byte_size,
+                          unsigned long long raw)
+{
+    char buf[128];
+    switch (encoding) {
+    case VD_ATE_signed:
+    case VD_ATE_signed_char:
+        if (byte_size == 8) snprintf(buf, sizeof(buf), "%lld", (long long)raw);
+        else snprintf(buf, sizeof(buf), "%lld", (long long)(int)raw);
+        break;
+    case VD_ATE_unsigned:
+    case VD_ATE_unsigned_char:
+    case VD_ATE_boolean:
+        if (byte_size == 8) snprintf(buf, sizeof(buf), "%llu", raw);
+        else snprintf(buf, sizeof(buf), "%llu", raw & ((1ULL << (byte_size * 8)) - 1));
+        break;
+    case VD_ATE_address:
+        snprintf(buf, sizeof(buf), "0x%llx", raw);
+        break;
+    case VD_ATE_float:
+        if (byte_size == 8) {
+            double d;
+            memcpy(&d, &raw, sizeof(d));
+            snprintf(buf, sizeof(buf), "%g", d);
+        } else {
+            float f;
+            unsigned int u = (unsigned int)raw;
+            memcpy(&f, &u, sizeof(f));
+            snprintf(buf, sizeof(buf), "%g", (double)f);
+        }
+        break;
+    default:
+        /* 未知/复合类型：按字节数给出整数与十六进制 */
+        if (byte_size == 8)
+            snprintf(buf, sizeof(buf), "0x%llx (%lld)", raw, (long long)raw);
+        else
+            snprintf(buf, sizeof(buf), "0x%llx", raw);
+        break;
+    }
+    return vd_xstrdup(buf);
+}
+
+/*
+ * 在当前帧按名称求值局部变量/参数。
+ * 成功返回 VD_OK 并通过 out 输出字符串，失败返回 VD_ERR_NOTFOUND。
+ */
+vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
+{
+    if (!dbg || !name || !out) return VD_ERR_INVAL;
+    *out = NULL;
+    if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_NOTFOUND;
+
+    vd_regs_t regs;
+    if (vd_get_regs(dbg, &regs) != VD_OK) return VD_ERR_NOTFOUND;
+
+    unsigned long rel_pc = (unsigned long)(regs.rip - (unsigned long long)dbg->load_base);
+    vd_func_desc_t *f = find_func(dbg, rel_pc);
+    if (!f) return VD_ERR_NOTFOUND;
+
+    vd_var_desc_t *v = find_var(f, name, rel_pc);
+    if (!v) return VD_ERR_NOTFOUND;
+
+    eval_result_t res;
+    if (eval_expr(dbg, &regs, v, rel_pc, &res) != 0 || !res.has_result)
+        return VD_ERR_NOTFOUND;
+
+    int sgn = (v->encoding == VD_ATE_signed || v->encoding == VD_ATE_signed_char ||
+               v->encoding == VD_ATE_float);
+    unsigned long long raw = res.value;
+    if (!res.is_value)
+        raw = read_int(dbg, res.value, v->byte_size, sgn);
+
+    *out = format_value(v->encoding, v->byte_size, raw);
+    return VD_OK;
+}

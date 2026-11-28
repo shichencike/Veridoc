@@ -58,6 +58,7 @@ void vd_destroy(vd_debugger_t *dbg)
     vd_bp_common_free(dbg);
     vd_sym_free(dbg);
     vd_lines_free(dbg);
+    vd_vars_free(dbg);
     free(dbg->path);
     free(dbg);
 }
@@ -77,11 +78,14 @@ vd_status_t vd_load(vd_debugger_t *dbg, const char *path)
 
     vd_sym_free(dbg);
     vd_lines_free(dbg);
+    vd_vars_free(dbg);
     dbg->initialized = 0;
 
     if (vd_sym_load(dbg) != 0) fprintf(stderr, "veridoc: 警告: 无法解析符号表\n");
     if (vd_lines_load(dbg) != 0)
         fprintf(stderr, "veridoc: 警告: 未找到 DWARF 调试信息，源码级功能受限\n");
+    if (vd_vars_load(dbg) != 0)
+        fprintf(stderr, "veridoc: 警告: 无法加载 DWARF 变量信息，print 局部变量受限\n");
 
     dbg->initialized = 1;
     return VD_OK;

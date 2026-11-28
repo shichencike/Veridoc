@@ -64,6 +64,7 @@ void vd_destroy(vd_debugger_t *dbg)
     vd_bp_common_free(dbg);
     vd_sym_free(dbg);
     vd_lines_free(dbg);
+    vd_vars_free(dbg);
     free(dbg->path);
     free(dbg->debug_event);
     free(dbg);
@@ -77,10 +78,13 @@ vd_status_t vd_load(vd_debugger_t *dbg, const char *path)
 
     vd_sym_free(dbg);
     vd_lines_free(dbg);
+    vd_vars_free(dbg);
     dbg->initialized = 0;
 
     if (vd_sym_load(dbg) != 0)
         fprintf(stderr, "veridoc: 警告: 无法解析 PE 符号表\n");
+    if (vd_lines_load(dbg) != 0)
+        fprintf(stderr, "veridoc: 提示: 未找到 DWARF 行号信息（MSVC PDB 暂不支持）\n");
     dbg->initialized = 1;
     return VD_OK;
 }

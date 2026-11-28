@@ -105,11 +105,14 @@ static const vd_doc_t g_docs[] = {
     },
     {
         "print",
-        "求值表达式",
+        "求值表达式与局部变量",
         "print <表达式>",
-        "求值十六进制常量、寄存器名或函数/符号地址。变量求值需要 DWARF location "
-        "支持，当前版本对复杂局部变量的支持有限。",
-        "veridoc> print rax\nveridoc> print factorial"
+        "求值四类表达式：(1) 十六进制常量；(2) 通用寄存器名（rax/rbx/...）；"
+        "(3) 当前栈帧的局部变量/参数——通过 DWARF location 表达式精确定位，"
+        "结合 CFI 计算 CFA，支持 fbreg/regN/bregN/addr 及常见算术操作，"
+        "并按变量类型（有符号/无符号/浮点/指针）格式化；"
+        "(4) 函数/符号地址。局部变量需可执行文件带 -g 调试信息。",
+        "veridoc> print rax\nveridoc> print n\nveridoc> print result\nveridoc> print factorial"
     },
     {
         "where",

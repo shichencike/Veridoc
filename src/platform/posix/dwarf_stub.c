@@ -21,3 +21,6 @@ unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int li
     (void)dbg; (void)file; (void)line;
     return 0;
 }
+
+int  vd_vars_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
+void vd_vars_free(vd_debugger_t *dbg) { (void)dbg; }

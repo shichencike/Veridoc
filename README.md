@@ -21,7 +21,8 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **完全原生**：不 fork/exec gdb，不解析任何外部调试器输出
 - **软件断点**：INT3（0xCC）机制，支持函数名 / 十六进制地址 / 文件:行号三种定位
 - **PIE / ASLR 支持**：自动计算加载基址（POSIX 读 `/proc/<pid>/maps`，Windows 读 PE 映像基址）
-- **源码级定位**：POSIX 端通过 libdwarf 解析 DWARF 行号表（Termux 无 libdwarf 时自动降级）
+- **源码级定位**：POSIX 端通过 libdwarf 解析 DWARF 行号表；Windows 端可选解析 PE 内嵌 DWARF（Termux 无 libdwarf 时自动降级）
+- **局部变量求值**：`print <变量>` 通过 DWARF location 表达式精确定位栈上/寄存器中的局部变量与参数，结合 CFI 解释器计算 CFA，按类型（有符号/无符号/浮点/指针）格式化
 - **调用栈回溯**：基于帧指针链，显示层级、地址、函数名与源码位置
 - **统一反汇编**：基于 Capstone，三平台一致，逐条指令带地址输出
 - **精确文档**：`help <命令>` 给出用法、说明与示例，与实际实现逐一对应
@@ -68,13 +69,20 @@ bash scripts/build-windows.sh --cross
 ```
 
 Windows 后端使用 `CreateProcess(DEBUG_PROCESS)` + `WaitForDebugEvent` + `GetThreadContext`，
-与 POSIX 后端提供完全相同的命令接口。
+与 POSIX 后端提供完全相同的命令接口。若用 MinGW 编译目标程序并带 `-g`，DWARF 段会嵌入 PE；
+在 MSYS2 安装 libdwarf 后可用 `-DVD_WINDOWS_DWARF=ON` 开启源码行号：
+
+```bash
+pacman -S mingw-w64-x86_64-libdwarf
+cmake -S . -B build -DVD_WINDOWS_DWARF=ON && cmake --build build
+```
 
 ### 构建选项
 
 | 选项 | 说明 |
 |---|---|
-| `VD_WITH_DWARF=OFF` | 关闭 DWARF（Termux 精简构建） |
+| `VD_WITH_DWARF=OFF` | 关闭 POSIX DWARF（Termux 精简构建） |
+| `VD_WINDOWS_DWARF=ON` | Windows 下启用 PE 内嵌 DWARF 行号（需 libdwarf） |
 | `VD_STATIC=ON` | 尽量静态链接（Linux） |
 
 ## 使用
@@ -98,7 +106,8 @@ veridoc> backtrace             # 查看调用栈
 veridoc> regs                  # 查看寄存器
 veridoc> disasm 24             # 反汇编当前位置 24 字节
 veridoc> step / next / finish  # 单步进入 / 跳过 / 运行到返回
-veridoc> print rax             # 求值寄存器 / 符号 / 十六进制常量
+veridoc> print rax             # 求值寄存器
+veridoc> print n               # 求值局部变量（需 -g 编译）
 veridoc> info break            # 查看断点列表
 veridoc> delete 1              # 删除 1 号断点
 veridoc> help break            # 查看 break 命令的精确文档
@@ -132,7 +141,7 @@ veridoc> quit                  # 退出
 ./tests/run_tests.sh
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print 与文档系统。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值与文档系统（共 17 项）。
 
 ## 作为库使用
 
@@ -170,11 +179,14 @@ src/
     │   ├── backend.c       ptrace 进程控制、寄存器、内存
     │   ├── elf_info.c      ELF 符号解析
     │   ├── dwarf_info.c    DWARF 行号解析
+    │   ├── dwarf_vars.c    DWARF 变量/CFI 信息解码
     │   ├── dwarf_stub.c    无 DWARF 降级桩
     │   └── pie.c           PIE 加载基址
     └── windows/            Windows 后端
         ├── backend.c       Win32 Debug API 进程控制
-        └── pe_info.c       PE/COFF 符号解析
+        ├── pe_info.c       PE/COFF 符号解析
+        └── dwarf_lines.c   PE 内嵌 DWARF 行号（可选）
+src/var_eval.c             公共层：DWARF 表达式求值 + CFA 解释
 ```
 
 两套后端实现同一份 `veridoc.h` 接口，公共层无需感知平台差异。
@@ -186,8 +198,11 @@ src/
 | 断点 / 单步 / 继续 | ✓ | ✓ | ✓ |
 | 寄存器 / 内存 / 反汇编 | ✓ | ✓ | ✓ |
 | 符号名解析 | ✓ (ELF) | ✓ (ELF) | ✓ (PE) |
-| 源码行号 | ✓ (DWARF) | 可选 | 规划中 |
+| 源码行号 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
+| 局部变量求值 | ✓ (DWARF) | 可选 | 规划中 (PDB) |
 | 命令行补全 | ✓ (readline) | ✓ | ✗ (fgets) |
+
+> Windows 的源码行号需在 MSYS2/MinGW 安装 libdwarf 并用 `-DVD_WINDOWS_DWARF=ON` 构建；MinGW 编译时加 `-g` 即可把 DWARF 段嵌入 PE。MSVC 的 PDB 调试信息暂不支持。
 
 ## 许可证
 

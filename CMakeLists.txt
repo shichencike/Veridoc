@@ -5,6 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 option(VD_WITH_DWARF "启用 DWARF 源码级调试（需要 libdwarf）" ON)
+option(VD_WINDOWS_DWARF "Windows 下启用 PE 内嵌 DWARF 行号（需要 MinGW libdwarf）" OFF)
 option(VD_STATIC     "尽量静态链接" OFF)
 
 # -------------------------------------------------------------------
@@ -12,6 +13,7 @@ option(VD_STATIC     "尽量静态链接" OFF)
 # -------------------------------------------------------------------
 set(VD_COMMON_SOURCES
     src/api.c
+    src/var_eval.c
     src/docs.c
     src/util.c
     src/main.c
@@ -27,6 +29,18 @@ set(VD_PLATFORM_DEPS "")
 if(WIN32)
     find_path(CAPSTONE_INCLUDE_DIR capstone/capstone.h)
     find_library(CAPSTONE_LIBRARY NAMES capstone capstone4)
+
+    # Windows 可选 DWARF 行号（MinGW/MSYS2 需安装 libdwarf）
+    set(VD_HAVE_WIN_DWARF OFF)
+    if(VD_WINDOWS_DWARF)
+        find_library(WDWARF_LIBRARY NAMES dwarf)
+        find_path(WDWARF_INCLUDE_DIR libdwarf/libdwarf.h)
+        if(WDWARF_LIBRARY AND WDWARF_INCLUDE_DIR)
+            set(VD_HAVE_WIN_DWARF ON)
+        else()
+            message(WARNING "未找到 Windows 版 libdwarf，PE DWARF 行号不可用")
+        endif()
+    endif()
 else()
     find_library(CAPSTONE_LIBRARY NAMES capstone)
     find_library(READLINE_LIBRARY NAMES readline)
@@ -57,6 +71,12 @@ if(WIN32)
         src/platform/windows/backend.c
         src/platform/windows/pe_info.c
     )
+    if(VD_HAVE_WIN_DWARF)
+        add_definitions(-DVD_WINDOWS_WITH_DWARF)
+        list(APPEND VD_PLATFORM_SOURCES src/platform/windows/dwarf_lines.c)
+        list(APPEND VD_PLATFORM_DEPS ${WDWARF_LIBRARY})
+        set(DWARF_INCLUDE_DIR ${WDWARF_INCLUDE_DIR})
+    endif()
     if(CAPSTONE_INCLUDE_DIR AND CAPSTONE_LIBRARY)
         list(APPEND VD_PLATFORM_DEPS ${CAPSTONE_LIBRARY})
     else()
@@ -75,7 +95,9 @@ else()
         list(APPEND VD_PLATFORM_DEPS ${ELF_LIBRARY})
     endif()
     if(VD_HAVE_DWARF)
-        list(APPEND VD_PLATFORM_SOURCES src/platform/posix/dwarf_info.c)
+        list(APPEND VD_PLATFORM_SOURCES
+             src/platform/posix/dwarf_info.c
+             src/platform/posix/dwarf_vars.c)
         list(APPEND VD_PLATFORM_DEPS ${DWARF_LIBRARY})
     else()
         add_definitions(-DVD_NO_DWARF)

@@ -216,7 +216,14 @@ vd_status_t vd_eval(const vd_debugger_t *dbg, const char *expr, char **out)
 #undef CHECK_REG
     }
 
-    /* 3. 符号地址 */
+    /* 3. 当前栈帧的局部变量/参数（DWARF location 求值） */
+    char *var = NULL;
+    if (vd_eval_variable((vd_debugger_t *)dbg, expr, &var) == VD_OK && var) {
+        *out = var;
+        return VD_OK;
+    }
+
+    /* 4. 符号地址 */
     unsigned long sym = vd_sym_lookup(dbg, expr);
     if (sym) {
         char buf[128];
@@ -225,10 +232,7 @@ vd_status_t vd_eval(const vd_debugger_t *dbg, const char *expr, char **out)
         return VD_OK;
     }
 
-    /* 4. 变量：通过 DWARF 定位栈上偏移（简化：从当前 rbp 读取） */
-    /*    这里做一个保守的近似：尝试把 expr 当作 rbp 相对偏移读取。 */
-    /*    完整的 DWARF 变量定位需要解析 location 表达式，留待后续增强。 */
-    *out = vd_xstrdup("<无法求值：仅支持寄存器/符号/十六进制常量>");
+    *out = vd_xstrdup("<无法求值：不是寄存器/局部变量/符号/十六进制常量>");
     return VD_ERR_NOTFOUND;
 }
 

@@ -33,6 +33,107 @@ typedef struct {
     int line;
 } vd_line_entry_t;
 
+/* ---- DWARF 常量（公共定义，值遵循 DWARF 规范，避免依赖 libdwarf 头文件）---- */
+#define VD_ATE_address       0x01
+#define VD_ATE_boolean       0x02
+#define VD_ATE_float         0x04
+#define VD_ATE_signed        0x05
+#define VD_ATE_signed_char   0x06
+#define VD_ATE_unsigned      0x07
+#define VD_ATE_unsigned_char 0x08
+
+#define VD_OP_addr           0x03
+#define VD_OP_deref          0x06
+#define VD_OP_const1u        0x08
+#define VD_OP_const1s        0x09
+#define VD_OP_const2u        0x0a
+#define VD_OP_const2s        0x0b
+#define VD_OP_const4u        0x0c
+#define VD_OP_const4s        0x0d
+#define VD_OP_const8u        0x0e
+#define VD_OP_const8s        0x0f
+#define VD_OP_plus_uconst    0x23
+#define VD_OP_constu         0x28
+#define VD_OP_consts         0x29
+#define VD_OP_lit0           0x30
+#define VD_OP_lit31          0x4f
+#define VD_OP_reg0           0x50
+#define VD_OP_reg31          0x6f
+#define VD_OP_breg0          0x70
+#define VD_OP_breg31         0x8f
+#define VD_OP_fbreg          0x91
+#define VD_OP_deref_size     0x94
+#define VD_OP_call_frame_cfa 0x9c
+#define VD_OP_stack_value    0x9f
+#define VD_OP_neg            0x14
+#define VD_OP_abs            0x19
+#define VD_OP_and            0x20
+#define VD_OP_or             0x21
+#define VD_OP_plus           0x22
+#define VD_OP_minus          0x1c
+#define VD_OP_mul            0x1e
+#define VD_OP_div            0x1f
+#define VD_OP_shl            0x24
+#define VD_OP_shr            0x25
+#define VD_OP_not            0x26
+#define VD_OP_xor            0x27
+
+/* DW_CFA 指令（用于 CFA 解释器） */
+#define VD_CFA_advance_loc        0x40
+#define VD_CFA_offset             0x80
+#define VD_CFA_set_loc            0x01
+#define VD_CFA_advance_loc1       0x02
+#define VD_CFA_advance_loc2       0x03
+#define VD_CFA_advance_loc4       0x04
+#define VD_CFA_restore            0xc0
+#define VD_CFA_offset_extended    0x05
+#define VD_CFA_restore_extended   0x06
+#define VD_CFA_remember_state     0x0a
+#define VD_CFA_restore_state      0x0b
+#define VD_CFA_def_cfa            0x0c
+#define VD_CFA_def_cfa_register   0x0d
+#define VD_CFA_def_cfa_offset     0x0e
+#define VD_CFA_def_cfa_sf         0x12
+#define VD_CFA_def_cfa_offset_sf  0x13
+
+/* ---- DWARF 变量求值（加载时解码为纯数据，求值时执行表达式栈）---- */
+
+/* 一条 DWARF location 操作 */
+typedef struct {
+    unsigned char op;    /* DW_OP_* 操作码 */
+    long long num;       /* 操作数（fbreg/breg 偏移或常量，已解码为有符号） */
+} vd_loc_op_t;
+
+/* 变量描述 */
+typedef struct {
+    char *name;
+    vd_loc_op_t *ops;
+    int op_count;
+    int encoding;        /* DW_ATE_* */
+    unsigned long byte_size;
+    int is_param;
+    unsigned long scope_low, scope_high;  /* 作用域相对地址范围（含） */
+} vd_var_desc_t;
+
+/* 函数描述（含其局部变量/参数） */
+typedef struct {
+    char *name;
+    unsigned long low, high;   /* 相对地址 [low, high) */
+    vd_var_desc_t *vars;
+    int var_count;
+} vd_func_desc_t;
+
+/* CFI 条目：缓存 FDE 的原始指令，求值时按 PC 解释出 CFA 规则 */
+typedef struct {
+    unsigned long low_pc, high_pc;
+    unsigned char *init_ops;   /* CIE initial instructions */
+    size_t init_len;
+    unsigned char *fde_ops;    /* FDE 自己的 CFI 指令 */
+    size_t fde_len;
+    unsigned code_align;       /* CIE code_alignment_factor */
+    long data_align;           /* CIE data_alignment_factor */
+} vd_cfi_t;
+
 /* 调试器对象 */
 struct vd_debugger {
     char *path;              /* 可执行文件绝对路径 */
@@ -54,6 +155,12 @@ struct vd_debugger {
     int symbol_count;
     vd_line_entry_t *lines;
     int line_count;
+
+    /* DWARF 变量与函数描述（后端填充） */
+    vd_func_desc_t *funcs;
+    int func_count;
+    vd_cfi_t *cfis;
+    int cfi_count;
 
     /* 当前停止状态 */
     int stop_signal;
@@ -99,8 +206,15 @@ int  vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel,
                      char *file, size_t file_len, int *line);
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int line);
 
+/* ---- DWARF 变量描述后端（POSIX: libdwarf；Windows/精简: stub）---- */
+int  vd_vars_load(vd_debugger_t *dbg);
+void vd_vars_free(vd_debugger_t *dbg);
+
 /* ---- POSIX: PIE 基址 ---- */
 unsigned long vd_get_load_base(pid_t pid, const char *path);
+
+/* ---- DWARF 变量求值（公共层 var_eval.c）---- */
+vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out);
 
 /* ---- 工具 ---- */
 void *vd_xmalloc(size_t n);

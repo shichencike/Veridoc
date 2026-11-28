@@ -62,6 +62,12 @@ check "断点列表" "$OUT" "编号.*地址.*位置"
 check "帮助文档" "$OUT" "用法: break"
 
 echo ""
+echo "[测试 6] DWARF 局部变量求值"
+OUT=$(printf 'break factorial\nrun\ncontinue\nnext\nnext\nnext\nnext\nnext\nprint n\nprint result\nquit\n' | timeout 20 ./veridoc examples/demo 2>&1)
+check "print 参数 n" "$OUT" "n = 5"
+check "print 局部变量 result" "$OUT" "result = 1"
+
+echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
 echo "================================"
