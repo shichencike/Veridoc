@@ -106,6 +106,29 @@ int vd_line_by_addr(const vd_debugger_t *dbg, unsigned long addr,
     return 0;
 }
 
+/*
+ * 把函数入口地址推进到函数体第一行（跳过 prologue）。
+ * gdb 的 "break function" 默认就做这件事：入口处帧指针尚未建立，
+ * DWARF location 表达式无效，直接停在那里会读到垃圾值且调用栈错误。
+ * 实现：在行号表中找到入口所在行，取其后第一个不同行的地址。
+ */
+unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry)
+{
+    if (!dbg || dbg->line_count == 0) return entry;
+
+    int i = 0;
+    while (i < dbg->line_count && dbg->lines[i].addr < entry) ++i;
+    if (i >= dbg->line_count) return entry;
+
+    int start_line = dbg->lines[i].line;
+    for (int j = i + 1; j < dbg->line_count; ++j) {
+        unsigned long a = dbg->lines[j].addr;
+        if (a <= entry || a - entry > 128) continue;  /* 只跳过短 prologue */
+        if (dbg->lines[j].line != start_line) return a;
+    }
+    return entry;
+}
+
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg,
                                     const char *file, int line)
 {

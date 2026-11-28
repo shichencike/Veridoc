@@ -25,7 +25,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake gcc libelf-dev libdwarf-dev libcapstone-dev libreadline-dev
+            cmake gcc g++ libelf-dev libdwarf-dev libcapstone-dev libreadline-dev
 
       - name: 放宽 ptrace 限制（如允许）
         run: sudo sysctl -w kernel.yama.ptrace_scope=0 || true
@@ -99,6 +99,48 @@ jobs:
         with:
           name: veridoc-windows-x86_64
           path: build-win/veridoc.exe
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------
+  # Windows 原生：MSYS2 MinGW-w64，真实 Win32 环境构建 + 基础验证
+  # ---------------------------------------------------------------
+  windows-native:
+    name: Windows 原生（MSYS2 MinGW-w64）
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 MSYS2 依赖
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-capstone
+            mingw-w64-x86_64-libdwarf
+
+      - name: 构建（启用 PE 内嵌 DWARF）
+        run: |
+          cmake -S . -B build-msys2 -G "MinGW Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release -DVD_WINDOWS_DWARF=ON
+          cmake --build build-msys2 -j4
+
+      - name: 基础验证（加载与内建文档）
+        run: |
+          gcc -g -O0 -o examples/demo.exe examples/demo.c
+          printf 'help break\nquit\n' | ./build-msys2/veridoc.exe examples/demo.exe
+
+      - name: 上传二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: veridoc-windows-native
+          path: build-msys2/veridoc.exe
           if-no-files-found: error
 
   # ---------------------------------------------------------------

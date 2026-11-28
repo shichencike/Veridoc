@@ -210,6 +210,8 @@ void vd_lines_free(vd_debugger_t *dbg);
 int  vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel,
                      char *file, size_t file_len, int *line);
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int line);
+/* 函数入口 -> 函数体第一行（跳过 prologue），无调试信息时返回入口本身 */
+unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry);
 
 /* ---- DWARF 变量描述后端（ELF / PE 内嵌 DWARF，共用 libdwarf）---- */
 int  vd_vars_load(vd_debugger_t *dbg);
@@ -223,6 +225,10 @@ unsigned long long vd_get_load_base(pid_t pid, const char *path);
 
 /* ---- DWARF 变量求值（公共层 var_eval.c）---- */
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out);
+vd_status_t vd_info_locals(const vd_debugger_t *dbg, char ***names,
+                           char ***values, int *count);
+void vd_locals_free(char **names, char **values, int count);
+vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *value);
 unsigned long long vd_compute_cfa(const vd_debugger_t *dbg, const vd_regs_t *regs,
                                   unsigned long rel_pc);
 void vd_frame_reset(vd_debugger_t *dbg);
@@ -232,5 +238,6 @@ void *vd_xmalloc(size_t n);
 void *vd_xrealloc(void *p, size_t n);
 char *vd_xstrdup(const char *s);
 char *vd_path_absolute(const char *path);
+char *vd_demangle(const char *name);   /* C++ 符号反修饰，失败返回 NULL */
 
 #endif /* VD_INTERNAL_H */

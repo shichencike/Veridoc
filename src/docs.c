@@ -121,7 +121,7 @@ static const vd_doc_t g_docs[] = {
         "disasm",
         "反汇编当前位置",
         "disasm [字节数]",
-        "从当前指令指针（rip）开始反汇编若干字节，使用 binutils 的 x86-64 解码器。"
+        "从当前指令指针（rip）开始反汇编若干字节，使用 Capstone 统一反汇编引擎。"
         "默认 32 字节。",
         "veridoc> disasm 48"
     },
@@ -135,6 +135,24 @@ static const vd_doc_t g_docs[] = {
         "并按变量类型（有符号/无符号/浮点/指针）格式化；"
         "(4) 函数/符号地址。局部变量需可执行文件带 -g 调试信息。",
         "veridoc> print rax\nveridoc> print n\nveridoc> print result\nveridoc> print factorial"
+    },
+    {
+        "info locals",
+        "列出当前帧的全部局部变量",
+        "info locals",
+        "列出当前选中栈帧中所有在作用域内可见的局部变量与参数，"
+        "按 DWARF location 表达式求值并显示其当前值。"
+        "配合 frame/up/down 可查看任意调用帧的变量。需可执行文件带 -g 调试信息。",
+        "veridoc> info locals\nveridoc> up\nveridoc> info locals"
+    },
+    {
+        "set",
+        "修改当前帧的局部变量",
+        "set <变量> = <值>",
+        "在当前选中栈帧中按 DWARF location 定位变量并写入被调试进程内存。"
+        "值支持十进制、0x 前缀十六进制、负数与浮点数；浮点变量按 IEEE-754 编码。"
+        "等号两侧允许空白。位于寄存器中或复合类型的变量暂不支持写入。",
+        "veridoc> set n = 10\nveridoc> set result = 0x2a\nveridoc> set x = -3.5"
     },
     {
         "where",

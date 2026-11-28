@@ -259,6 +259,56 @@ static void cmd_print(const char *arg)
     }
 }
 
+static void cmd_info_locals(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    char **names = NULL, **values = NULL;
+    int count = 0;
+    if (vd_info_locals(g_dbg, &names, &values, &count) != VD_OK || count == 0) {
+        printf("当前帧没有可求值的局部变量。\n");
+        vd_locals_free(names, values, count);
+        return;
+    }
+    printf(COLOR_BOLD "局部变量 (" COLOR_RESET "%d" COLOR_BOLD "):" COLOR_RESET "\n", count);
+    for (int i = 0; i < count; ++i)
+        printf("  %s = " COLOR_CYAN "%s" COLOR_RESET "\n", names[i], values[i]);
+    vd_locals_free(names, values, count);
+}
+
+static void cmd_set(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: set <变量> = <值>\n"); return; }
+    char *copy = strdup(arg);
+    char *eq = strchr(copy, '=');
+    if (!eq) { printf("用法: set <变量> = <值>\n"); free(copy); return; }
+    *eq = '\0';
+
+    char *name = copy;
+    while (*name == ' ' || *name == '\t') ++name;
+    char *ne = name + strlen(name);
+    while (ne > name && (ne[-1] == ' ' || ne[-1] == '\t')) --ne;
+    *ne = '\0';
+
+    char *value = eq + 1;
+    while (*value == ' ' || *value == '\t') ++value;
+    char *ve = value + strlen(value);
+    while (ve > value && (ve[-1] == ' ' || ve[-1] == '\t')) --ve;
+    *ve = '\0';
+
+    if (!*name || !*value) { printf("用法: set <变量> = <值>\n"); free(copy); return; }
+
+    vd_status_t st = vd_set_variable(g_dbg, name, value);
+    if (st == VD_OK)
+        printf(COLOR_GREEN "✓ " COLOR_RESET "%s = %s\n", name, value);
+    else if (st == VD_ERR_PARSE)
+        print_error("无法解析数值");
+    else if (st == VD_ERR_NOTSUP)
+        print_error("该变量位于寄存器中或类型暂不支持写入");
+    else
+        print_error("设置失败（变量不在当前作用域？）");
+    free(copy);
+}
+
 static void cmd_where(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
@@ -308,7 +358,11 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "run") == 0) cmd_run(arg);
     else if (strcmp(cmd, "break") == 0) cmd_break(arg);
     else if (strcmp(cmd, "b") == 0) cmd_break(arg);
-    else if (strcmp(cmd, "info") == 0 && arg && strcmp(arg, "break") == 0) cmd_info_break();
+    else if (strcmp(cmd, "info") == 0 && arg) {
+        if (strcmp(arg, "break") == 0) cmd_info_break();
+        else if (strcmp(arg, "locals") == 0) cmd_info_locals();
+        else printf("用法: info <break|locals>\n");
+    }
     else if (strcmp(cmd, "delete") == 0) cmd_delete(arg);
     else if (strcmp(cmd, "continue") == 0 || strcmp(cmd, "c") == 0) cmd_continue();
     else if (strcmp(cmd, "step") == 0 || strcmp(cmd, "s") == 0) cmd_step();
@@ -321,6 +375,7 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "regs") == 0) cmd_regs();
     else if (strcmp(cmd, "disasm") == 0) cmd_disasm(arg);
     else if (strcmp(cmd, "print") == 0 || strcmp(cmd, "p") == 0) cmd_print(arg);
+    else if (strcmp(cmd, "set") == 0) cmd_set(arg);
     else if (strcmp(cmd, "where") == 0) cmd_where();
     else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "h") == 0) {
         if (arg && *arg) vd_doc_show(arg);

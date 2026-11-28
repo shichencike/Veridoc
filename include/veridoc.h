@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define VD_VERSION "0.1.0"
+#define VD_VERSION "0.2.0"
 
 /* ------------------------------------------------------------------ */
 /* 错误码                                                              */
@@ -27,7 +27,8 @@ typedef enum {
     VD_ERR_NOMEM = -3,      /* 内存不足 */
     VD_ERR_NOTFOUND = -4,   /* 未找到符号 / 断点等 */
     VD_ERR_STATE = -5,      /* 调试器状态不对（如未加载程序） */
-    VD_ERR_PARSE = -6       /* 解析失败 */
+    VD_ERR_PARSE = -6,      /* 解析失败 */
+    VD_ERR_NOTSUP = -7      /* 该位置/类型暂不支持 */
 } vd_status_t;
 
 /* ------------------------------------------------------------------ */
@@ -178,6 +179,16 @@ vd_frame_t *vd_backtrace(const vd_debugger_t *dbg, int max_frames, int *count);
 
 /** 释放 vd_backtrace 返回的帧数组。 */
 void vd_frames_free(vd_frame_t *frames, int count);
+
+/** 列出当前选中帧的全部局部变量/参数；names/values 各含 count 项，需 vd_locals_free 释放。 */
+vd_status_t vd_info_locals(const vd_debugger_t *dbg, char ***names,
+                           char ***values, int *count);
+
+/** 释放 vd_info_locals 返回的数组。 */
+void vd_locals_free(char **names, char **values, int count);
+
+/** 在当前选中帧设置局部变量的值（value 支持十进制/0x 十六进制/负数/浮点）。 */
+vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *value);
 
 /** 选择调用栈中的当前帧（0 = 栈顶）。成功返回 VD_OK。 */
 vd_status_t vd_frame_select(vd_debugger_t *dbg, int level);

@@ -110,9 +110,17 @@ void vd_sym_free(vd_debugger_t *dbg)
 unsigned long vd_sym_lookup(const vd_debugger_t *dbg, const char *name)
 {
     if (!dbg || !name) return 0;
-    for (int i = 0; i < dbg->symbol_count; ++i)
+    for (int i = 0; i < dbg->symbol_count; ++i) {
         if (strcmp(dbg->symbols[i].name, name) == 0)
             return dbg->symbols[i].value;
+        /* C++: 用户通常输入反修饰后的名字，如 fibonacci(int) */
+        char *dem = vd_demangle(dbg->symbols[i].name);
+        if (dem) {
+            int match = (strcmp(dem, name) == 0);
+            free(dem);
+            if (match) return dbg->symbols[i].value;
+        }
+    }
     return 0;
 }
 
@@ -132,6 +140,12 @@ int vd_sym_by_addr(const vd_debugger_t *dbg, unsigned long addr,
         }
     }
     if (!best) return -1;
-    snprintf(buf, len, "%s", best);
+    char *dem = vd_demangle(best);
+    if (dem) {
+        snprintf(buf, len, "%s", dem);
+        free(dem);
+    } else {
+        snprintf(buf, len, "%s", best);
+    }
     return 0;
 }

@@ -7,7 +7,9 @@
  */
 #include "internal.h"
 
+#include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 
 #define VD_STACK_MAX 64
 
@@ -367,33 +369,31 @@ static char *format_value(int encoding, unsigned long byte_size,
     return vd_xstrdup(buf);
 }
 
-/*
- * 在当前帧按名称求值局部变量/参数。
- * 成功返回 VD_OK 并通过 out 输出字符串，失败返回 VD_ERR_NOTFOUND。
- */
-vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
+/* 取当前选中帧的求值上下文：寄存器、相对 PC、所在函数 */
+static int frame_context(const vd_debugger_t *dbg, vd_regs_t *regs,
+                         unsigned long *rel_pc, vd_func_desc_t **out_func)
 {
-    if (!dbg || !name || !out) return VD_ERR_INVAL;
-    *out = NULL;
-    if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_NOTFOUND;
-
-    vd_regs_t regs;
     if (dbg->frame_regs_valid) {
-        regs = dbg->frame_regs;
-    } else if (vd_get_regs(dbg, &regs) != VD_OK) {
-        return VD_ERR_NOTFOUND;
+        *regs = dbg->frame_regs;
+    } else if (vd_get_regs(dbg, regs) != VD_OK) {
+        return -1;
     }
+    *rel_pc = (unsigned long)(regs->rip - dbg->load_base);
+    *out_func = find_func((vd_debugger_t *)dbg, *rel_pc);
+    return *out_func ? 0 : -1;
+}
 
-    unsigned long rel_pc = (unsigned long)(regs.rip - (unsigned long long)dbg->load_base);
-    vd_func_desc_t *f = find_func(dbg, rel_pc);
-    if (!f) return VD_ERR_NOTFOUND;
-
+/* 求值单个变量并格式化为字符串；失败返回 NULL */
+static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
+                             vd_func_desc_t *f, unsigned long rel_pc,
+                             const char *name)
+{
     vd_var_desc_t *v = find_var(f, name, rel_pc);
-    if (!v) return VD_ERR_NOTFOUND;
+    if (!v) return NULL;
 
     eval_result_t res;
-    if (eval_expr(dbg, &regs, v, rel_pc, &res) != 0 || !res.has_result)
-        return VD_ERR_NOTFOUND;
+    if (eval_expr(dbg, regs, v, rel_pc, &res) != 0 || !res.has_result)
+        return NULL;
 
     int sgn = (v->encoding == VD_ATE_signed || v->encoding == VD_ATE_signed_char ||
                v->encoding == VD_ATE_float);
@@ -401,6 +401,140 @@ vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
     if (!res.is_value)
         raw = read_int(dbg, res.value, v->byte_size, sgn);
 
-    *out = format_value(v->encoding, v->byte_size, raw);
+    return format_value(v->encoding, v->byte_size, raw);
+}
+
+/* 在当前帧按名称求值局部变量/参数 */
+vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
+{
+    if (!dbg || !name || !out) return VD_ERR_INVAL;
+    *out = NULL;
+    if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_NOTFOUND;
+
+    vd_regs_t regs;
+    unsigned long rel_pc = 0;
+    vd_func_desc_t *f = NULL;
+    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return VD_ERR_NOTFOUND;
+
+    *out = eval_var_string(dbg, &regs, f, rel_pc, name);
+    return *out ? VD_OK : VD_ERR_NOTFOUND;
+}
+
+/* 列出当前帧全部局部变量（按名字去重，只取当前作用域内可见的） */
+vd_status_t vd_info_locals(const vd_debugger_t *dbg, char ***out_names,
+                           char ***out_values, int *out_count)
+{
+    if (!dbg || !out_names || !out_values || !out_count) return VD_ERR_INVAL;
+    *out_names = NULL;
+    *out_values = NULL;
+    *out_count = 0;
+    if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_NOTFOUND;
+
+    vd_regs_t regs;
+    unsigned long rel_pc = 0;
+    vd_func_desc_t *f = NULL;
+    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return VD_ERR_NOTFOUND;
+
+    /* 第一遍：收集可见且唯一的名字 */
+    const char **names = vd_xmalloc(sizeof(char *) * (f->var_count + 1));
+    int n = 0;
+    for (int i = 0; i < f->var_count; ++i) {
+        const vd_var_desc_t *v = &f->vars[i];
+        if (v->scope_low && (rel_pc < v->scope_low || rel_pc >= v->scope_high))
+            continue;
+        int dup = 0;
+        for (int j = 0; j < n; ++j)
+            if (strcmp(names[j], v->name) == 0) { dup = 1; break; }
+        if (!dup) names[n++] = v->name;
+    }
+    if (n == 0) { free(names); return VD_ERR_NOTFOUND; }
+
+    char **out_n = vd_xmalloc(sizeof(char *) * n);
+    char **out_v = vd_xmalloc(sizeof(char *) * n);
+    int count = 0;
+    for (int i = 0; i < n; ++i) {
+        char *val = eval_var_string((vd_debugger_t *)dbg, &regs, f, rel_pc, names[i]);
+        if (!val) continue;
+        out_n[count] = vd_xstrdup(names[i]);
+        out_v[count] = val;
+        ++count;
+    }
+    free(names);
+
+    if (count == 0) { free(out_n); free(out_v); return VD_ERR_NOTFOUND; }
+    *out_names = out_n;
+    *out_values = out_v;
+    *out_count = count;
     return VD_OK;
+}
+
+void vd_locals_free(char **names, char **values, int count)
+{
+    if (!names && !values) return;
+    for (int i = 0; i < count; ++i) {
+        free(names ? names[i] : NULL);
+        free(values ? values[i] : NULL);
+    }
+    free(names);
+    free(values);
+}
+
+/* 解析用户输入的值为机器字节（小端），支持整数/浮点/十六进制/负数 */
+static int parse_value(const vd_var_desc_t *v, const char *text,
+                       unsigned char *buf, size_t sz)
+{
+    char *end = NULL;
+    unsigned long long raw = 0;
+
+    if (v->encoding == VD_ATE_float && (sz == 4 || sz == 8)) {
+        double d = strtod(text, &end);
+        if (end == text || *end != '\0') return -1;
+        if (sz == 4) {
+            float f = (float)d;
+            memcpy(buf, &f, 4);
+        } else {
+            memcpy(buf, &d, 8);
+        }
+        return 0;
+    }
+
+    const char *p = text;
+    int neg = 0;
+    if (*p == '-' || *p == '+') { neg = (*p == '-'); ++p; }
+    int base = 10;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+    errno = 0;
+    raw = strtoull(p, &end, base);
+    if (end == p || *end != '\0' || errno == ERANGE) return -1;
+    if (neg) raw = 0ULL - raw;
+
+    for (size_t i = 0; i < sz; ++i)
+        buf[i] = (unsigned char)(raw >> (8 * i));
+    return 0;
+}
+
+/* 在当前帧设置局部变量的值 */
+vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *value)
+{
+    if (!dbg || !name || !value) return VD_ERR_INVAL;
+    if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_STATE;
+
+    vd_regs_t regs;
+    unsigned long rel_pc = 0;
+    vd_func_desc_t *f = NULL;
+    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return VD_ERR_NOTFOUND;
+
+    vd_var_desc_t *v = find_var(f, name, rel_pc);
+    if (!v) return VD_ERR_NOTFOUND;
+    if (v->byte_size == 0 || v->byte_size > 16) return VD_ERR_NOTSUP;
+
+    eval_result_t res;
+    if (eval_expr(dbg, &regs, v, rel_pc, &res) != 0 || !res.has_result)
+        return VD_ERR_NOTFOUND;
+    if (res.is_value) return VD_ERR_NOTSUP;   /* 寄存器中的变量暂不支持写入 */
+
+    unsigned char buf[16] = {0};
+    if (parse_value(v, value, buf, v->byte_size) != 0) return VD_ERR_PARSE;
+    return vd_write_mem(dbg, res.value, buf, v->byte_size) == VD_OK
+               ? VD_OK : VD_ERR_SYSCALL;
 }

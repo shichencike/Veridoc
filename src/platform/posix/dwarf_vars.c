@@ -384,6 +384,22 @@ static void process_subprogram(Dwarf_Debug dw, Dwarf_Die die, func_vec_t *vec)
     Dwarf_Attribute na = 0;
     if (dwarf_attr(die, DW_AT_name, &na, &err) == DW_DLV_OK)
         dwarf_formstring(na, &name, &err);
+
+    /* C++ 成员函数常把名字/参数放在 DW_AT_specification 指向的声明 DIE 中 */
+    Dwarf_Die spec_die = 0;
+    if (!name) {
+        Dwarf_Attribute sa = 0;
+        if (dwarf_attr(die, DW_AT_specification, &sa, &err) == DW_DLV_OK) {
+            Dwarf_Off soff = 0;
+            if (dwarf_global_formref(sa, &soff, &err) == DW_DLV_OK)
+                dwarf_offdie(dw, soff, &spec_die, &err);
+        }
+        if (spec_die) {
+            Dwarf_Attribute sna = 0;
+            if (dwarf_attr(spec_die, DW_AT_name, &sna, &err) == DW_DLV_OK)
+                dwarf_formstring(sna, &name, &err);
+        }
+    }
     if (!name) return;
 
     vd_func_desc_t func;
@@ -394,6 +410,7 @@ static void process_subprogram(Dwarf_Debug dw, Dwarf_Die die, func_vec_t *vec)
 
     var_vec_t vv = {0};
     collect_vars(dw, die, &vv, func.low, func.high);
+    if (spec_die) collect_vars(dw, spec_die, &vv, func.low, func.high);
     func.vars = vv.v;
     func.var_count = vv.count;
 

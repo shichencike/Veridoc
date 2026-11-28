@@ -27,21 +27,32 @@ vd_status_t vd_break(vd_debugger_t *dbg, const char *location)
         if (end == location || *end != '\0') return VD_ERR_PARSE;
         is_absolute = 1;
     }
-    /* 2. 文件:行（DWARF 相对地址） */
-    else if (strchr(location, ':')) {
-        char *colon = strrchr(location, ':');
-        char *file = vd_xmalloc(colon - location + 1);
-        memcpy(file, location, colon - location);
-        file[colon - location] = '\0';
-        int line = atoi(colon + 1);
-        rel = vd_addr_by_line(dbg, file, line);
-        free(file);
-        if (!rel) return VD_ERR_NOTFOUND;
-    }
-    /* 3. 函数名（符号表相对地址） */
+    /* 2. 函数名（符号表相对地址，含 C++ 反修饰名）。
+     *    必须先于"文件:行号"判断，否则 C++ 的 :: 会被误当成行号分隔符。 */
     else {
-        rel = vd_sym_lookup(dbg, location);
-        if (!rel) return VD_ERR_NOTFOUND;
+        unsigned long entry = vd_sym_lookup(dbg, location);
+        if (entry) {
+            /* 跳过函数 prologue：停在函数体第一行，此时帧指针已建立，
+             * DWARF location 有效，调用栈也正确（与 gdb 默认行为一致）。 */
+            rel = vd_prologue_end(dbg, entry);
+        } else if (strchr(location, ':')) {
+            /* 3. 文件:行（DWARF 相对地址） */
+            char *colon = strrchr(location, ':');
+            const char *p = colon + 1;
+            int all_digits = *p != '\0';
+            for (; *p; ++p)
+                if (*p < '0' || *p > '9') { all_digits = 0; break; }
+            if (!all_digits) return VD_ERR_NOTFOUND;
+            char *file = vd_xmalloc(colon - location + 1);
+            memcpy(file, location, colon - location);
+            file[colon - location] = '\0';
+            int line = atoi(colon + 1);
+            rel = vd_addr_by_line(dbg, file, line);
+            free(file);
+            if (!rel) return VD_ERR_NOTFOUND;
+        } else {
+            return VD_ERR_NOTFOUND;
+        }
     }
 
     unsigned long long runtime_addr = is_absolute ? absolute

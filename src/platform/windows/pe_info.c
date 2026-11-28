@@ -176,6 +176,11 @@ unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int li
     (void)dbg; (void)file; (void)line;
     return 0;
 }
+unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry)
+{
+    (void)dbg;
+    return entry;
+}
 #endif /* !VD_WINDOWS_WITH_DWARF */
 
 #else /* !VD_WINDOWS —— 提供 stub 以便公共层编译（理论上不会链接） */
@@ -188,6 +193,7 @@ int vd_lines_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
 void vd_lines_free(vd_debugger_t *dbg) { (void)dbg; }
 int vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel, char *file, size_t file_len, int *line) { (void)dbg; (void)rel; (void)file; (void)file_len; (void)line; return -1; }
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int line) { (void)dbg; (void)file; (void)line; return 0; }
+unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry) { (void)dbg; return entry; }
 int  vd_vars_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
 void vd_vars_free(vd_debugger_t *dbg) { (void)dbg; }
 unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg) { (void)dbg; return 0; }

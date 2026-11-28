@@ -120,4 +120,19 @@ unsigned long vd_addr_by_line(const vd_debugger_t *dbg,
     return 0;
 }
 
+unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry)
+{
+    if (!dbg || dbg->line_count == 0) return entry;
+    int i = 0;
+    while (i < dbg->line_count && dbg->lines[i].addr < entry) ++i;
+    if (i >= dbg->line_count) return entry;
+    int start_line = dbg->lines[i].line;
+    for (int j = i + 1; j < dbg->line_count; ++j) {
+        unsigned long a = dbg->lines[j].addr;
+        if (a <= entry || a - entry > 128) continue;
+        if (dbg->lines[j].line != start_line) return a;
+    }
+    return entry;
+}
+
 #endif /* VD_WINDOWS_WITH_DWARF */

@@ -7,6 +7,7 @@
 #  include <direct.h>
 #else
 #  include <unistd.h>
+#  include <dlfcn.h>
 #endif
 
 void *vd_xmalloc(size_t n)
@@ -29,6 +30,36 @@ char *vd_xstrdup(const char *s)
     char *p = vd_xmalloc(n);
     memcpy(p, s, n);
     return p;
+}
+
+/*
+ * Itanium ABI C++ 符号反修饰（fibonacci(int) <- _Z9fibonaccii）。
+ * 通过 dlopen 动态加载，避免给纯 C 项目引入静态 C++ 运行时依赖；
+ * 找不到 C++ ABI 库时返回 NULL，调用方降级显示原始符号。
+ */
+char *vd_demangle(const char *name)
+{
+#ifndef VD_WINDOWS
+    if (!name || name[0] != '_' || name[1] != 'Z') return NULL;
+
+    typedef char *(*demangle_fn)(const char *, char *, size_t *, int *);
+    static demangle_fn fn = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        void *h = dlopen("libstdc++.so.6", RTLD_LAZY);
+        if (!h) h = dlopen("libc++abi.so.1", RTLD_LAZY);
+        if (h) fn = (demangle_fn)dlsym(h, "__cxa_demangle");
+    }
+    if (!fn) return NULL;
+
+    int status = 0;
+    char *out = fn(name, NULL, NULL, &status);
+    return status == 0 ? out : NULL;
+#else
+    (void)name;
+    return NULL;
+#endif
 }
 
 char *vd_path_absolute(const char *path)

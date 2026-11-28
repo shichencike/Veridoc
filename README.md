@@ -26,6 +26,7 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **源码级定位**：POSIX 端通过 libdwarf 解析 DWARF 行号表；Windows 端可选解析 PE 内嵌 DWARF（Termux 无 libdwarf 时自动降级）
 - **局部变量求值**：`print <变量>` 通过 DWARF location 表达式精确定位栈上/寄存器中的局部变量与参数，结合 CFI 解释器计算 CFA，按类型（有符号/无符号/浮点/指针）格式化
 - **多帧变量选择**：`frame` / `up` / `down` 选择调用栈中的任意帧，`print` 按当前帧上下文求值，`backtrace` 用 `=>` 标记当前帧
+- **变量查看与写入**：`info locals` 一次列出当前帧全部可见变量，`set <变量> = <值>` 按 DWARF 位置写回进程内存（支持十进制、十六进制与浮点）
 - **调用栈回溯**：基于帧指针链，显示层级、地址、函数名与源码位置
 - **统一反汇编**：基于 Capstone，三平台一致，逐条指令带地址输出
 - **精确文档**：`help <命令>` 给出用法、说明与示例，与实际实现逐一对应
@@ -112,6 +113,8 @@ veridoc> disasm 24             # 反汇编当前位置 24 字节
 veridoc> step / next / finish  # 单步进入 / 跳过 / 运行到返回
 veridoc> print rax             # 求值寄存器
 veridoc> print n               # 求值局部变量（需 -g 编译）
+veridoc> info locals           # 列出当前帧全部局部变量
+veridoc> set n = 10            # 修改局部变量（支持十六进制/浮点）
 veridoc> info break            # 查看断点列表
 veridoc> delete 1              # 删除 1 号断点
 veridoc> help break            # 查看 break 命令的精确文档
@@ -126,6 +129,8 @@ veridoc> quit                  # 退出
 | `run` | | 启动被调试程序 |
 | `break` | `b` | 设置断点 |
 | `info break` | | 列出断点 |
+| `info locals` | | 列出当前帧局部变量 |
+| `set` | | 修改当前帧局部变量 |
 | `delete` | | 删除断点 |
 | `continue` | `c` | 继续运行 |
 | `step` | `s` | 单步进入 |
@@ -145,22 +150,27 @@ veridoc> quit                  # 退出
 ## 测试与 CI
 
 ```bash
-./tests/run_tests.sh              # Linux 端到端测试（23 项）
+./tests/run_tests.sh              # Linux 端到端测试（34 项）
 ./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择与文档系统（共 23 项）。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数调试（共 34 项）。
 
 GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
 
 | Job | 内容 |
 | --- | --- |
-| `linux-full` | 完整依赖构建 + 23 项端到端测试 |
+| `linux-full` | 完整依赖构建 + 34 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
+| `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
 | `pe-dwarf` | MinGW PE 内嵌 DWARF 变量解码与 RVA 归一化 |
 
 构建产物（Linux / Windows 二进制）会作为 Actions artifact 上传，可在工作流页面下载。
+
+推送 `v*` 标签时，`release.yml` 会自动构建 Linux / Windows 二进制并创建 GitHub Release。
+
+实战调试记录（C++ 与真实开源项目 Lua 5.4，含与 gdb 的对照）：[docs/DEBUGGING_EXPERIENCE.md](docs/DEBUGGING_EXPERIENCE.md)
 
 ## 作为库使用
 
