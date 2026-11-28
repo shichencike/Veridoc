@@ -1,0 +1,171 @@
+/*
+ * docs.c - 精确的内建文档
+ *
+ * 每条命令的记录包含：摘要、用法、详细说明与示例。
+ * "文档精确" 是 Veridoc 的核心原则之一，因此这里的信息与实际实现逐一对应。
+ */
+#include "docs.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static const vd_doc_t g_docs[] = {
+    {
+        "load",
+        "加载可执行文件并解析符号与调试信息",
+        "load <可执行文件>",
+        "读取 ELF 文件，解析符号表（函数名->地址）和 DWARF 行号表（地址->源码行）。"
+        "必须在 run 之前调用。建议编译时带 -g -O0 以获得完整调试信息。",
+        "veridoc> load ./examples/demo"
+    },
+    {
+        "run",
+        "启动被调试程序",
+        "run [参数...]",
+        "通过 fork + PTRACE_TRACEME 创建子进程并执行目标程序，停在程序入口处。"
+        "此命令会先恢复先前设置的断点字节到进程内存。",
+        "veridoc> run"
+    },
+    {
+        "break",
+        "设置断点",
+        "break <函数名|0x地址|文件:行号>",
+        "在指定位置插入 INT3（0xCC）软件断点。支持三种定位方式："
+        "函数名（需符号表）、十六进制地址、文件:行号（需 DWARF）。"
+        "断点命中时自动恢复原指令字节并将指令指针回退。",
+        "veridoc> break factorial\nveridoc> break demo.c:8"
+    },
+    {
+        "info break",
+        "列出所有断点",
+        "info break",
+        "显示每个断点的编号、地址、位置描述、命中次数和启用状态。",
+        "veridoc> info break"
+    },
+    {
+        "delete",
+        "删除断点",
+        "delete <编号>",
+        "按 info break 显示的编号删除断点，并恢复目标地址处的原始指令字节。",
+        "veridoc> delete 1"
+    },
+    {
+        "continue",
+        "继续运行到下一个断点或程序结束",
+        "continue",
+        "让被调试进程继续执行。若当前停在断点处，会先单步越过该断点再继续，"
+        "以避免重复命中。",
+        "veridoc> continue"
+    },
+    {
+        "step",
+        "单步进入",
+        "step",
+        "执行一条指令后停下。若该指令是函数调用，会进入函数内部。"
+        "基于 PTRACE_SINGLESTEP 实现。",
+        "veridoc> step"
+    },
+    {
+        "next",
+        "单步跳过",
+        "next",
+        "执行一条指令后停下。若当前指令是 call，则跳过整个函数调用，"
+        "停在下一条指令。",
+        "veridoc> next"
+    },
+    {
+        "finish",
+        "运行到当前函数返回",
+        "finish",
+        "在当前函数的返回地址处设置临时断点并继续，停在函数返回之后。",
+        "veridoc> finish"
+    },
+    {
+        "backtrace",
+        "查看调用栈",
+        "backtrace",
+        "基于帧指针链（rbp）回溯调用栈，显示每层的层级、指令地址、"
+        "函数名（来自符号表）和源码位置（来自 DWARF）。",
+        "veridoc> backtrace"
+    },
+    {
+        "regs",
+        "查看寄存器",
+        "regs",
+        "显示当前时刻所有通用寄存器的值（十六进制），含 rip/rsp/rbp 等。",
+        "veridoc> regs"
+    },
+    {
+        "disasm",
+        "反汇编当前位置",
+        "disasm [字节数]",
+        "从当前指令指针（rip）开始反汇编若干字节，使用 binutils 的 x86-64 解码器。"
+        "默认 32 字节。",
+        "veridoc> disasm 48"
+    },
+    {
+        "print",
+        "求值表达式",
+        "print <表达式>",
+        "求值十六进制常量、寄存器名或函数/符号地址。变量求值需要 DWARF location "
+        "支持，当前版本对复杂局部变量的支持有限。",
+        "veridoc> print rax\nveridoc> print factorial"
+    },
+    {
+        "where",
+        "查看当前停止位置",
+        "where",
+        "显示当前指令地址、所属函数及对应的源码文件与行号。",
+        "veridoc> where"
+    },
+    {
+        "help",
+        "查看命令文档",
+        "help [命令名]",
+        "不带参数时列出所有命令；带命令名时显示该命令的完整文档（用法、说明、示例）。",
+        "veridoc> help break"
+    },
+    {
+        "quit",
+        "退出调试器",
+        "quit",
+        "终止被调试进程（若仍在运行）并退出 Veridoc。",
+        "veridoc> quit"
+    },
+};
+
+static const int g_doc_count = sizeof(g_docs) / sizeof(g_docs[0]);
+
+const vd_doc_t *vd_doc_find(const char *name)
+{
+    if (!name) return NULL;
+    for (int i = 0; i < g_doc_count; ++i)
+        if (strcmp(g_docs[i].name, name) == 0) return &g_docs[i];
+    return NULL;
+}
+
+const vd_doc_t *vd_doc_all(void) { return g_docs; }
+
+void vd_doc_list(void)
+{
+    printf("可用命令（help <命令> 查看详细文档）:\n");
+    printf("%-12s %s\n", "命令", "摘要");
+    printf("%-12s %s\n", "------------", "----------------------------------------");
+    for (int i = 0; i < g_doc_count; ++i)
+        printf("%-12s %s\n", g_docs[i].name, g_docs[i].summary);
+}
+
+void vd_doc_show(const char *name)
+{
+    const vd_doc_t *d = vd_doc_find(name);
+    if (!d) {
+        printf("未找到命令 '%s' 的文档。输入 help 查看所有命令。\n", name);
+        return;
+    }
+    printf("\n");
+    printf("命令: %s\n", d->name);
+    printf("摘要: %s\n", d->summary);
+    printf("用法: %s\n", d->usage);
+    printf("\n说明:\n  %s\n", d->desc);
+    printf("\n示例:\n  %s\n\n", d->example);
+}

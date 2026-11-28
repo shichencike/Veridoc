@@ -5,12 +5,16 @@
 .DS_Store
 Thumbs.db
 
-# 依赖与构建产物
-node_modules/
+# 构建产物
+build/
+*.o
+*.d
+/veridoc
+/examples/demo
+
+# Python（若有辅助脚本）
 __pycache__/
 *.pyc
-dist/
-build/
 
 # 环境变量与密钥
 .env

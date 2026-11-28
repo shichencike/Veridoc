@@ -1,0 +1,368 @@
+/*
+ * main.c - Veridoc 交互式 CLI
+ *
+ * 提供人类可读的命令输入与干净的结构化输出。
+ */
+#include "veridoc.h"
+#include "docs.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <readline/readline.h>
+#include <readline/history.h>
+
+#define COLOR_RESET  "\033[0m"
+#define COLOR_GREEN  "\033[32m"
+#define COLOR_CYAN   "\033[36m"
+#define COLOR_YELLOW "\033[33m"
+#define COLOR_RED    "\033[31m"
+#define COLOR_BOLD   "\033[1m"
+
+static vd_debugger_t *g_dbg = NULL;
+
+/* ------------------------------------------------------------------ */
+/* 输出辅助                                                            */
+/* ------------------------------------------------------------------ */
+
+static void print_error(const char *msg)
+{
+    printf(COLOR_RED "错误: " COLOR_RESET "%s\n", msg);
+}
+
+static void print_status(const char *msg)
+{
+    printf(COLOR_GREEN "✓ " COLOR_RESET "%s\n", msg);
+}
+
+/* ------------------------------------------------------------------ */
+/* 命令实现                                                            */
+/* ------------------------------------------------------------------ */
+
+static void cmd_load(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: load <可执行文件>\n"); return; }
+    if (vd_load(g_dbg, arg) == VD_OK)
+        print_status("已加载");
+    else
+        print_error("加载失败");
+}
+
+static void cmd_run(const char *arg)
+{
+    if (!vd_is_running(g_dbg) && vd_pid(g_dbg) < 0) {
+        /* 尚未启动 */
+    }
+    char *args[64] = {0};
+    int argc = 0;
+    if (arg && *arg) {
+        /* 按空格拆分参数 */
+        char *copy = strdup(arg);
+        char *tok = strtok(copy, " \t");
+        while (tok && argc < 63) { args[argc++] = tok; tok = strtok(NULL, " \t"); }
+        vd_set_args(g_dbg, args);
+        free(copy);
+    }
+    if (vd_run(g_dbg) == VD_OK)
+        print_status("程序已启动，停在入口处");
+    else
+        print_error("启动失败（是否已 load？）");
+}
+
+static void cmd_break(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: break <函数名|0x地址|文件:行号>\n"); return; }
+    if (vd_break(g_dbg, arg) == VD_OK)
+        printf(COLOR_GREEN "✓ " COLOR_RESET "断点已设置: %s\n", arg);
+    else
+        print_error("无法设置断点（符号未找到或位置无效）");
+}
+
+static void cmd_info_break(void)
+{
+    int count = 0;
+    const vd_breakpoint_t *bps = vd_breakpoints(g_dbg, &count);
+    if (!bps || count == 0) { printf("当前没有断点。\n"); return; }
+    printf("%-4s %-18s %-24s %-8s %s\n",
+           "编号", "地址", "位置", "命中", "状态");
+    printf("%-4s %-18s %-24s %-8s %s\n",
+           "----", "------------------", "------------------------", "--------", "------");
+    for (int i = 0; i < count; ++i) {
+        printf("%-4d 0x%-16lx %-24s %-8d %s\n",
+               i + 1, bps[i].addr,
+               bps[i].location ? bps[i].location : "-",
+               bps[i].hit_count,
+               bps[i].enabled ? "启用" : "禁用");
+    }
+}
+
+static void cmd_delete(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: delete <编号>\n"); return; }
+    int n = atoi(arg);
+    if (vd_delete_breakpoint(g_dbg, n) == VD_OK)
+        print_status("断点已删除");
+    else
+        print_error("无效的断点编号");
+}
+
+static void cmd_continue(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    if (vd_continue(g_dbg) != VD_OK) { print_error("继续失败"); return; }
+    if (!vd_is_running(g_dbg)) { printf("程序已退出。\n"); return; }
+    int sig = g_dbg ? 0 : 0; /* 占位，停止原因由 where 展示 */
+    (void)sig;
+    printf("已停止。输入 " COLOR_CYAN "where" COLOR_RESET " 查看位置。\n");
+}
+
+static void cmd_step(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    if (vd_step(g_dbg) == VD_OK)
+        printf("单步完成。\n");
+    else
+        print_error("单步失败");
+}
+
+static void cmd_next(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    if (vd_next(g_dbg) == VD_OK)
+        printf("单步（跳过）完成。\n");
+    else
+        print_error("单步失败");
+}
+
+static void cmd_finish(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    if (vd_finish(g_dbg) == VD_OK)
+        printf("已运行到函数返回。\n");
+    else
+        print_error("finish 失败");
+}
+
+static void cmd_backtrace(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    int count = 0;
+    vd_frame_t *frames = vd_backtrace(g_dbg, 32, &count);
+    if (!frames || count == 0) { printf("无法获取调用栈。\n"); return; }
+
+    printf(COLOR_BOLD "调用栈 (" COLOR_RESET "%d 帧" COLOR_BOLD "):" COLOR_RESET "\n", count);
+    for (int i = 0; i < count; ++i) {
+        printf("  #%d  ", i);
+        if (frames[i].func)
+            printf(COLOR_CYAN "%s" COLOR_RESET, frames[i].func);
+        else
+            printf("0x%lx", frames[i].addr);
+        if (frames[i].file && frames[i].line > 0)
+            printf("  at %s:%d", frames[i].file, frames[i].line);
+        else if (frames[i].func)
+            printf("  (0x%lx)", frames[i].addr);
+        printf("\n");
+    }
+    vd_frames_free(frames, count);
+}
+
+static void cmd_regs(void)
+{
+    vd_regs_t regs;
+    if (vd_get_regs(g_dbg, &regs) != VD_OK) { print_error("无法读取寄存器"); return; }
+
+    printf(COLOR_BOLD "寄存器:" COLOR_RESET "\n");
+    const char *names[] = {"rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp",
+                           "r8","r9","r10","r11","r12","r13","r14","r15","rip"};
+    unsigned long long vals[] = {regs.rax,regs.rbx,regs.rcx,regs.rdx,regs.rsi,
+        regs.rdi,regs.rbp,regs.rsp,regs.r8,regs.r9,regs.r10,regs.r11,
+        regs.r12,regs.r13,regs.r14,regs.r15,regs.rip};
+    for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); ++i) {
+        if (i % 3 == 0 && i > 0) printf("\n");
+        printf("  " COLOR_YELLOW "%-4s" COLOR_RESET " = 0x%-16llx", names[i], vals[i]);
+    }
+    printf("\n");
+}
+
+static void cmd_disasm(const char *arg)
+{
+    unsigned long addr = 0;
+    vd_regs_t regs;
+    if (vd_get_regs(g_dbg, &regs) == VD_OK) addr = regs.rip;
+    size_t bytes = arg && *arg ? (size_t)atoi(arg) : 32;
+    if (bytes == 0) bytes = 32;
+
+    char *out = NULL;
+    if (vd_disassemble(g_dbg, addr, bytes, &out) != VD_OK || !out) {
+        print_error("反汇编失败");
+        return;
+    }
+    printf(COLOR_BOLD "反汇编 @ 0x%lx:" COLOR_RESET "\n%s", addr, out);
+    vd_free(out);
+}
+
+static void cmd_print(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: print <表达式>\n"); return; }
+    char *out = NULL;
+    if (vd_eval(g_dbg, arg, &out) == VD_OK && out) {
+        printf("%s = %s\n", arg, out);
+        vd_free(out);
+    } else {
+        printf("%s = " COLOR_YELLOW "<无法求值>" COLOR_RESET "\n", arg);
+        if (out) vd_free(out);
+    }
+}
+
+static void cmd_where(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    vd_regs_t regs;
+    if (vd_get_regs(g_dbg, &regs) != VD_OK) { print_error("无法读取寄存器"); return; }
+
+    printf("当前位置: " COLOR_CYAN "0x%llx" COLOR_RESET "\n", regs.rip);
+    char func[256] = {0};
+    if (vd_addr_to_func(g_dbg, regs.rip, func, sizeof(func)) == VD_OK)
+        printf("函数: " COLOR_CYAN "%s" COLOR_RESET "\n", func);
+    char file[512] = {0};
+    int line = 0;
+    if (vd_addr_to_line(g_dbg, regs.rip, file, sizeof(file), &line) == VD_OK)
+        printf("源码: %s:%d\n", file, line);
+}
+
+/* ------------------------------------------------------------------ */
+/* 命令分派                                                            */
+/* ------------------------------------------------------------------ */
+
+static void dispatch(char *line)
+{
+    /* 去掉首尾空白 */
+    char *s = line;
+    while (*s == ' ' || *s == '\t') ++s;
+    char *end = s + strlen(s);
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n')) --end;
+    *end = '\0';
+    if (!*s) return;
+
+    /* 拆分命令与参数 */
+    char *space = strchr(s, ' ');
+    char cmd[64] = {0};
+    char *arg = NULL;
+    if (space) {
+        size_t n = space - s;
+        if (n >= sizeof(cmd)) n = sizeof(cmd) - 1;
+        memcpy(cmd, s, n);
+        cmd[n] = '\0';
+        arg = space + 1;
+        while (*arg == ' ') ++arg;
+    } else {
+        snprintf(cmd, sizeof(cmd), "%s", s);
+    }
+
+    if (strcmp(cmd, "load") == 0) cmd_load(arg);
+    else if (strcmp(cmd, "run") == 0) cmd_run(arg);
+    else if (strcmp(cmd, "break") == 0) cmd_break(arg);
+    else if (strcmp(cmd, "b") == 0) cmd_break(arg);
+    else if (strcmp(cmd, "info") == 0 && arg && strcmp(arg, "break") == 0) cmd_info_break();
+    else if (strcmp(cmd, "delete") == 0) cmd_delete(arg);
+    else if (strcmp(cmd, "continue") == 0 || strcmp(cmd, "c") == 0) cmd_continue();
+    else if (strcmp(cmd, "step") == 0 || strcmp(cmd, "s") == 0) cmd_step();
+    else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "n") == 0) cmd_next();
+    else if (strcmp(cmd, "finish") == 0) cmd_finish();
+    else if (strcmp(cmd, "backtrace") == 0 || strcmp(cmd, "bt") == 0) cmd_backtrace();
+    else if (strcmp(cmd, "regs") == 0) cmd_regs();
+    else if (strcmp(cmd, "disasm") == 0) cmd_disasm(arg);
+    else if (strcmp(cmd, "print") == 0 || strcmp(cmd, "p") == 0) cmd_print(arg);
+    else if (strcmp(cmd, "where") == 0) cmd_where();
+    else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "h") == 0) {
+        if (arg && *arg) vd_doc_show(arg);
+        else vd_doc_list();
+    }
+    else if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "q") == 0) {
+        /* 由主循环处理 */
+        printf("__QUIT__\n");
+    }
+    else {
+        printf("未知命令: %s（输入 help 查看可用命令）\n", cmd);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tab 补全                                                            */
+/* ------------------------------------------------------------------ */
+
+static char *cmd_completion(const char *text, int state)
+{
+    static int idx;
+    static size_t len;
+    if (!state) { idx = 0; len = strlen(text); }
+    const vd_doc_t *docs = vd_doc_all();
+    for (int i = idx; docs[i].name; ++i) {
+        if (strncmp(docs[i].name, text, len) == 0) {
+            idx = i + 1;
+            return strdup(docs[i].name);
+        }
+    }
+    return NULL;
+}
+
+static char **cmd_completion_func(const char *text, int start, int end)
+{
+    (void)start; (void)end;
+    rl_attempted_completion_over = 1;
+    return rl_completion_matches(text, cmd_completion);
+}
+
+/* ------------------------------------------------------------------ */
+
+static void usage(const char *prog)
+{
+    printf("Veridoc %s - 更符合人类的原生 C 调试器\n\n", vd_version());
+    printf("用法:\n");
+    printf("  %s                进入交互式调试器\n", prog);
+    printf("  %s <可执行文件>    加载程序并进入交互式调试器\n", prog);
+    printf("  %s -h              显示本帮助\n", prog);
+    printf("\n进入后输入 help 查看命令，输入 quit 退出。\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        usage(argv[0]);
+        return 0;
+    }
+
+    g_dbg = vd_create();
+    if (!g_dbg) { fprintf(stderr, "创建调试器失败\n"); return 1; }
+
+    if (argc >= 2) {
+        if (vd_load(g_dbg, argv[1]) != VD_OK) {
+            fprintf(stderr, "无法加载 %s\n", argv[1]);
+            vd_destroy(g_dbg);
+            return 1;
+        }
+        printf("已加载: %s\n", argv[1]);
+    }
+
+    printf(COLOR_BOLD "Veridoc %s" COLOR_RESET " - 输入 " COLOR_CYAN "help" COLOR_RESET
+           " 查看命令，" COLOR_CYAN "quit" COLOR_RESET " 退出\n\n", vd_version());
+
+    rl_attempted_completion_function = cmd_completion_func;
+
+    char *line = NULL;
+    while ((line = readline("veridoc> ")) != NULL) {
+        if (*line) add_history(line);
+        if (strcmp(line, "quit") == 0 || strcmp(line, "q") == 0) {
+            free(line);
+            break;
+        }
+        dispatch(line);
+        free(line);
+    }
+    printf("\n");
+
+    vd_destroy(g_dbg);
+    return 0;
+}
