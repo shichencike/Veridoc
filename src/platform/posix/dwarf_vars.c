@@ -223,6 +223,7 @@ void vd_type_free(vd_type_desc_t *t)
         vd_type_free(m->nested);
     }
     vd_type_free(t->elem_type);
+    vd_type_free(t->stl_map_pair_type);
     free(t->members);
     free(t->name);
     free(t);
@@ -288,14 +289,128 @@ static int find_member_rec(vd_type_desc_t *td, unsigned long base,
  * libstdc++ 与 libc++ 的名字都含 "basic_string<char"。 */
 static int is_basic_string_name(const char *name)
 {
-    return name && strstr(name, "basic_string<char") &&
-           !strstr(name, "basic_string_view");
+    if (!name) return 0;
+    /* 必须以 basic_string 或 std::…::basic_string 开头（允许前导 __cxx11 命名空间），
+     * 不能是 map<…>/vector<…> 等把 basic_string 当作模板参数的外层容器。 */
+    const char *p = strstr(name, "basic_string<char");
+    if (!p || strstr(name, "basic_string_view")) return 0;
+    /* 名字必须从 p 或其前面的 std/__cxx11 命名空间限定符开始；
+     * 若 p 之前出现 '<'（说明被包在别的模板里），则不是 string 本体。 */
+    const char *lt = strchr(name, '<');
+    return !lt || p < lt;
+}
+
+/* 查找指定名字的子 DIE（可选 tag 过滤），返回 0 表示未找到。 */
+static Dwarf_Die find_child_named(Dwarf_Debug dw, Dwarf_Die die,
+                                  const char *name, Dwarf_Half want_tag)
+{
+    Dwarf_Error err = 0;
+    Dwarf_Die child = 0;
+    if (dwarf_child(die, &child, &err) != DW_DLV_OK) return 0;
+    Dwarf_Die c = child;
+    for (;;) {
+        Dwarf_Half tag = 0;
+        int match = 0;
+        if (dwarf_tag(c, &tag, &err) == DW_DLV_OK && (!want_tag || tag == want_tag)) {
+            Dwarf_Attribute na = 0;
+            if (dwarf_attr(c, DW_AT_name, &na, &err) == DW_DLV_OK) {
+                char *nm = NULL;
+                if (dwarf_formstring(na, &nm, &err) == DW_DLV_OK && nm &&
+                    strcmp(nm, name) == 0) match = 1;
+            }
+        }
+        if (match) return c;
+        Dwarf_Die next = 0;
+        if (dwarf_siblingof(dw, c, &next, &err) != DW_DLV_OK) break;
+        c = next;
+    }
+    return 0;
+}
+
+/* 解引用 typedef/const/volatile 链，得到最终类型 DIE 的偏移。 */
+static int deref_type_die(Dwarf_Debug dw, Dwarf_Die die, Dwarf_Off *out, int depth)
+{
+    if (!die || depth > 8) return 0;
+    Dwarf_Error err = 0;
+    Dwarf_Attribute a = 0;
+    if (dwarf_attr(die, DW_AT_type, &a, &err) != DW_DLV_OK) return 0;
+    Dwarf_Off off = 0;
+    if (dwarf_global_formref(a, &off, &err) != DW_DLV_OK) return 0;
+    Dwarf_Die next = 0;
+    if (dwarf_offdie(dw, off, &next, &err) != DW_DLV_OK) return 0;
+    Dwarf_Half tag = 0;
+    dwarf_tag(next, &tag, &err);
+    if (tag == DW_TAG_typedef || tag == DW_TAG_const_type ||
+        tag == DW_TAG_volatile_type || tag == DW_TAG_reference_type)
+        return deref_type_die(dw, next, out, depth + 1);
+    *out = off;
+    return 1;
+}
+
+/* 递归 DIE 搜索：在当前 DIE 及其类型引用可达的子树里找名为 _Val 的
+ * DW_TAG_template_type_param，把它的 DW_AT_type attribute 返回。
+ * 用于从 std::map 的 DIE 找到 pair<Key,Value> 类型。 */
+static int find_val_type_attr(Dwarf_Debug dw, Dwarf_Die die,
+                              Dwarf_Attribute *out, int depth)
+{
+    if (!die || depth > 10) return 0;
+    Dwarf_Error err = 0;
+    Dwarf_Die child = 0;
+    if (dwarf_child(die, &child, &err) == DW_DLV_OK) {
+        Dwarf_Die c = child;
+        for (;;) {
+            Dwarf_Half tag = 0;
+            if (dwarf_tag(c, &tag, &err) == DW_DLV_OK &&
+                tag == DW_TAG_template_type_param) {
+                char *nm = NULL;
+                Dwarf_Attribute na = 0;
+                if (dwarf_attr(c, DW_AT_name, &na, &err) == DW_DLV_OK &&
+                    dwarf_formstring(na, &nm, &err) == DW_DLV_OK && nm &&
+                    strcmp(nm, "_Val") == 0) {
+                    Dwarf_Attribute ta = 0;
+                    if (dwarf_attr(c, DW_AT_type, &ta, &err) == DW_DLV_OK) {
+                        *out = ta;
+                        return 1;
+                    }
+                }
+            }
+            Dwarf_Die next = 0;
+            if (dwarf_siblingof(dw, c, &next, &err) != DW_DLV_OK) break;
+            c = next;
+        }
+    }
+    /* 递归进入类型引用（typedef/struct/class/inheritance）的子级 */
+    child = 0;
+    if (dwarf_child(die, &child, &err) == DW_DLV_OK) {
+        Dwarf_Die c = child;
+        for (;;) {
+            Dwarf_Half tag = 0;
+            if (dwarf_tag(c, &tag, &err) == DW_DLV_OK &&
+                (tag == DW_TAG_typedef || tag == DW_TAG_structure_type ||
+                 tag == DW_TAG_class_type || tag == DW_TAG_inheritance)) {
+                Dwarf_Off off = 0;
+                if (deref_type_die(dw, c, &off, 0)) {
+                    Dwarf_Die sub = 0;
+                    if (dwarf_offdie(dw, off, &sub, &err) == DW_DLV_OK &&
+                        find_val_type_attr(dw, sub, out, depth + 1))
+                        return 1;
+                }
+            }
+            Dwarf_Die next = 0;
+            if (dwarf_siblingof(dw, c, &next, &err) != DW_DLV_OK) break;
+            c = next;
+        }
+    }
+    return 0;
 }
 
 /* 把聚合类型补充为 STL 容器语义：
  * - std::vector：定位 _M_start/_M_finish，元素类型借用 _M_start 指针类型；
- * - std::basic_string<char>：定位 _M_p/_M_string_length/_M_local_buf。 */
-static void setup_stl_container(vd_type_desc_t *td)
+ * - std::basic_string<char>：定位 _M_p/_M_string_length/_M_local_buf；
+ * - std::map：定位根指针偏移，加载 pair<_Val> 键值类型。
+ * dw/die/depth 供 map 从 DIE 模板参数解析 pair 类型。 */
+static void setup_stl_container(Dwarf_Debug dw, Dwarf_Die die,
+                                vd_type_desc_t *td, int depth)
 {
     if (!td || !td->name) return;
 
@@ -326,6 +441,33 @@ static void setup_stl_container(vd_type_desc_t *td)
         td->stl_str_p_off = p_off;
         td->stl_str_len_off = len_off;
         td->stl_str_local_off = has_local ? local_off : 16;
+        return;
+    }
+
+    /* std::map<K,V,...>：红黑树。libstdc++ 与 libc++ 的节点布局在此按
+     * _Rb_tree_node_base 处理：_M_color@0/parent@8/left@16/right@24，value@32。 */
+    if (strstr(td->name, "map<")) {
+        unsigned long root_off = 0;
+        vd_member_desc_t *dummy = NULL;
+        /* 根指针 _M_parent：从 map 对象沿 _M_t/_M_header 累加，
+         * 但 find_member_rec 找的是第一个同名成员，这里需要 header 内的那个。 */
+        if (!find_member_rec(td, 0, "_M_parent", &root_off, &dummy, 0)) return;
+
+        /* pair 键值类型：递归从 _Val 模板参数加载 pair<Key,Value> DIE。 */
+        vd_type_desc_t *pair_td = NULL;
+        Dwarf_Attribute val_attr = 0;
+        if (find_val_type_attr(dw, die, &val_attr, 0)) {
+            int pe = -1;
+            unsigned long pb = 0;
+            resolve_type(dw, val_attr, &pe, &pb, &pair_td, depth + 1);
+        }
+        /* 找不到 pair 时仍标记 map，值按原始字节格式化。 */
+        td->is_stl_map = 1;
+        td->stl_map_root_off = root_off;
+        td->stl_map_left_off = 16;
+        td->stl_map_right_off = 24;
+        td->stl_map_pair_off = 32;
+        td->stl_map_pair_type = pair_td;   /* 新分配，由 vd_type_free 释放 */
     }
 }
 
@@ -396,6 +538,19 @@ static void load_members(Dwarf_Debug dw, Dwarf_Die die, vd_type_desc_t *td,
         Dwarf_Attribute ta = 0;
         if (dwarf_attr(child, DW_AT_type, &ta, &err) == DW_DLV_OK)
             resolve_type(dw, ta, &m.encoding, &m.byte_size, &m.nested, depth + 1);
+
+        /* 位域：DW_AT_bit_size + DW_AT_data_bit_offset（DWARF4/5 标准属性）。
+         * 旧版 DWARF2/3 用 DW_AT_bit_offset（从存储单元高位算），暂按 data_bit_offset 处理。 */
+        Dwarf_Attribute ba = 0;
+        if (dwarf_attr(child, DW_AT_bit_size, &ba, &err) == DW_DLV_OK) {
+            Dwarf_Unsigned v = 0;
+            if (dwarf_formudata(ba, &v, &err) == DW_DLV_OK) m.bit_size = (unsigned)v;
+        }
+        Dwarf_Attribute boa = 0;
+        if (dwarf_attr(child, DW_AT_data_bit_offset, &boa, &err) == DW_DLV_OK) {
+            Dwarf_Unsigned v = 0;
+            if (dwarf_formudata(boa, &v, &err) == DW_DLV_OK) m.bit_offset = (unsigned)v;
+        }
 
         td->members = vd_xrealloc(td->members,
                                   sizeof(vd_member_desc_t) * (td->member_count + 1));
@@ -522,7 +677,7 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                 if (name) td->name = vd_xstrdup(name);
             }
             load_members(dw, die, td, 0, depth);
-            setup_stl_container(td);   /* std::vector 补充容器语义 */
+            setup_stl_container(dw, die, td, depth);   /* STL 容器补充语义 */
             *out_type = td;
             *encoding = -1;   /* 标记聚合类型 */
             break;

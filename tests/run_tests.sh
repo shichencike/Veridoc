@@ -179,6 +179,24 @@ else
     echo "  跳过（未安装 g++）"
 fi
 
+echo "[测试 17] 位域读取、符号扩展与写入"
+gcc -g -O0 -o build-cmake/bitfield-test tests/fixtures/bitfield_demo.c || exit 1
+OUT=$(printf 'break bitfield_demo.c:16\nrun\ncontinue\nprint f\nprint f.d\nset f.a = 2\nprint f\nquit\n' | timeout 20 ./veridoc build-cmake/bitfield-test 2>&1)
+check "位域聚合摘要" "$OUT" "f = {a = 5, b = 19, c = 200, d = -3, e = 3000}"
+check "有符号位域符号扩展" "$OUT" "f.d = -3"
+check "位域写入读回" "$OUT" "f = {a = 2, b = 19, c = 200, d = -3, e = 3000}"
+
+echo "[测试 18] std::map 红黑树遍历与格式化"
+if command -v g++ >/dev/null 2>&1; then
+    g++ -g -O0 -o build-cmake/map-test tests/fixtures/stl_map_demo.cpp || exit 1
+    OUT=$(printf 'break stl_map_demo.cpp:19\nrun\ncontinue\nprint m\nprint nums\nprint objs\nquit\n' | timeout 20 ./veridoc build-cmake/map-test 2>&1)
+    check "map<int,string> 中序遍历" "$OUT" "m = {1 => \"one\", 2 => \"two\", 5 => \"five\"}"
+    check "map 删除节点与 key 有序" "$OUT" "nums = {1 => 10, 3 => 30}"
+    check "map<string,struct> 格式化" "$OUT" "objs = {\"alpha\" => {n = 7, x = 1.25}}"
+else
+    echo "  跳过（未安装 g++）"
+fi
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

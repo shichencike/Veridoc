@@ -110,7 +110,10 @@ typedef struct {
     unsigned long offset;          /* 相对聚合对象起始的字节偏移 */
     int encoding;                  /* DW_ATE_*；-1 表示嵌套聚合 */
     unsigned long byte_size;
-    vd_loc_op_t *type_ops;         /* 预留：成员自身 location（bitfield 等） */
+    /* 位域：bit_size > 0 表示是位域；bit_offset 为相对存储单元的位偏移 */
+    unsigned bit_size;
+    unsigned bit_offset;
+    vd_loc_op_t *type_ops;         /* 预留：成员自身 location */
     int type_op_count;
     struct vd_type_desc *nested;   /* 嵌套类型（结构体/类），否则 NULL */
 } vd_member_desc_t;
@@ -142,6 +145,14 @@ typedef struct vd_type_desc {
      * _M_string_length 是长度；SSO 时 _M_p 指向对象内 obj+stl_str_local_off。 */
     int is_stl_string;
     unsigned long stl_str_p_off, stl_str_len_off, stl_str_local_off;
+
+    /* STL 关联容器（std::map）：红黑树。root_off 是根指针相对容器对象起始的偏移；
+     * node_left/right/pair_off 是节点内 _M_left/_M_right/value(pair) 的偏移；
+     * pair_type 描述键值类型（成员 first/second），借用，不单独释放。 */
+    int is_stl_map;
+    unsigned long stl_map_root_off;
+    unsigned long stl_map_left_off, stl_map_right_off, stl_map_pair_off;
+    struct vd_type_desc *stl_map_pair_type;
 } vd_type_desc_t;
 
 /* 变量描述 */

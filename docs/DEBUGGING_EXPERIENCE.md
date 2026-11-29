@@ -203,12 +203,69 @@ gdb 的 `print s` 直接显示字符串内容。Veridoc 不调用 `_M_data()` �
 自然获得路径组合能力（`vector<string>` 无需额外代码）。至此 C++ 日常调试最常见的两类容器
 都已覆盖。
 
+## 第七轮：位域（bitfield）
+
+### 被调试程序
+
+`tests/fixtures/bitfield_demo.c`：一个 `struct Flags` 含 5 个位域（3/5/8/4/12 位），其中 `d` 是
+有符号位域。`gcc -g -O0` 编译，断点设在全部赋值完成后的 `return` 行。
+
+### 实测结果
+
+| 场景 | 结果 |
+|---|---|
+| `print f` | `{a = 5, b = 19, c = 200, d = -3, e = 3000}` |
+| `print f.d` | `-3`，有符号 4 位域正确符号扩展 |
+| `set f.a = 2` 后 `print f` | `{a = 2, b = 19, ...}`，相邻位域不受影响 |
+
+> 实现要点：GCC 用 DWARF4/5 的 `DW_AT_bit_size` + `DW_AT_data_bit_offset`（从存储单元最低位算
+> 的绝对位偏移）描述位域，比旧的 `DW_OP_bit_piece` 更直接。提取与写入用纯 C 的移位 + 掩码 +
+> 符号扩展，不涉及任何编译器私有语法或内部头，保证 Linux/Termux/Windows 三平台可编译。写入采用
+> 读-改-写：先读存储单元，清掉目标位段再填入新值，因此不会破坏同一单元里的其它位域。
+
+### 结论
+
+位域是类型系统里的"带位宽标量成员"，纳入成员描述后，`print` 与 `set` 自动获得支持，
+和访问普通成员完全同构。
+
+## 第八轮：C++ STL 关联容器（`std::map`）
+
+### 被调试程序
+
+`tests/fixtures/stl_map_demo.cpp`：`map<int,string> m`、`map<int,int> nums`（插入后删除一个键）、
+`map<string,Val> objs`（结构体值）。`g++ -g -O0` 编译。
+
+### 实测结果
+
+| 场景 | 结果 |
+|---|---|
+| `print m` | `{1 => "one", 2 => "two", 5 => "five"}`，中序遍历、键有序 |
+| `print nums` | `{1 => 10, 3 => 30}`，删除节点后遍历仍正确 |
+| `print objs` | `{"alpha" => {n = 7, x = 1.25}}`，string 键 + 结构体值 |
+
+> 实现要点：`std::map` 是红黑树。根指针 `_M_parent` 相对容器对象的偏移由 `find_member_rec`
+> 沿 `_M_t` → `_Rb_tree` → `_M_header` 继承链累加得出（实测 16）；节点内 `_M_left`@16 /
+> `_M_right`@24 / value(pair)@32 是 libstdc++ 稳定布局；中序遍历得到有序键。键值类型不靠名字
+> 猜测——从 map DIE 递归找到 `_Val` 模板参数，用 `dwarf_offdie` 动态加载 `pair<Key,Value>` 的
+> 类型树，因此 string 键、结构体值都能正确格式化。
+>
+> 过程中修掉一个隐蔽 bug：string 识别原用子串匹配 `basic_string<char`，而 `map<int,string>`
+> 的类型名里也含 `basic_string`，导致 map 被误判为 string 而提前返回。改为要求 `basic_string`
+> 出现在第一个 `<` 之前（即类型本体而非模板参数），map 才被正确识别。
+
+### 结论
+
+关联容器是"运行时可遍历的聚合集合"，与 vector 的"运行时可知长度的连续序列"形成互补。
+两者都复用同一套类型树与格式化框架，新增容器种类只需补充容器语义，不需改动路径解析器。
+
 ## 已知边界（实测）
 
-- 复合类型已支持 C/C++ 结构体/类/联合体、数组、`std::vector` 与 `std::string` 的展开（嵌套路径、
-  `ptr->field`、`this->field`、`arr[i]`、`p[i]`、`v[i]`、`s[i]` 与聚合摘要），但多维数组索引、
-  其他 STL 容器（`std::map`、`std::list`、`std::unordered_map` 等）仍需专门解析；DWARF 复杂
-  location 操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
+- 复合类型已支持 C/C++ 结构体/类/联合体、数组、`std::vector`、`std::string`、`std::map` 与位域
+  的展开（嵌套路径、`ptr->field`、`this->field`、`arr[i]`、`p[i]`、`v[i]`、`s[i]`、`m[k]` 不支持、
+  `f.bit` 与聚合摘要），但多维数组索引、其它容器（`std::list`、`std::unordered_map`、`std::set`
+  等）仍需专门解析；DWARF 复杂 location 操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
+- `std::map` 支持按值查看整体（`print m`），不支持 `m[k]` 下标求值（那需要调用 `operator[]` 或
+  在树中按键查找）；节点布局按 libstdc++ 红黑树结构处理，libc++ 的 `__tree` 布局不同需另适配。
 - `std::string` 目前按 `basic_string<char>`（`char` 元素）处理，`std::wstring`/`u16string`/
   `u32string` 等宽字符特化暂不支持；libc++ 的 string 内部布局不同，回退按偏移 16 处理但不保证正确。
 - 位于寄存器中的变量不支持 `set`（返回"暂不支持"），需要编译器把变量 spill 到栈。

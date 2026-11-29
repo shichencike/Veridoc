@@ -229,6 +229,51 @@ static unsigned long long read_int(const vd_debugger_t *dbg,
     return u;
 }
 
+/* 从位域存储单元提取指定位段。unit_addr 是存储单元首字节地址，
+ * bit_offset 为从该单元最低位算起的位偏移（DWARF DW_AT_data_bit_offset）。
+ * 返回已符号扩展（若 signed）或零扩展的值。 */
+static unsigned long long read_bitfield(const vd_debugger_t *dbg,
+                                        unsigned long long unit_addr,
+                                        unsigned bit_offset, unsigned bit_size,
+                                        int signed_field)
+{
+    if (bit_size == 0 || bit_size > 64) return 0;
+    /* 一次最多读 8 字节覆盖位域（位域不跨 8 字节边界，C 标准保证在存储类型内） */
+    unsigned char raw[8] = {0};
+    size_t need = (bit_offset + bit_size + 7) / 8;
+    if (need == 0) need = 1;
+    if (need > sizeof(raw)) need = sizeof(raw);
+    if (vd_read_mem(dbg, unit_addr, raw, need) != VD_OK) return 0;
+    unsigned long long word = 0;
+    for (size_t i = 0; i < need; ++i) word |= (unsigned long long)raw[i] << (8 * i);
+
+    unsigned long long val = (word >> bit_offset) & ((bit_size == 64) ? ~0ULL
+                                                     : ((1ULL << bit_size) - 1));
+    if (signed_field && bit_size < 64 && (val & (1ULL << (bit_size - 1))))
+        val |= ~((1ULL << bit_size) - 1);   /* 符号扩展 */
+    return val;
+}
+
+/* 把值写入位域存储单元（读-改-写，保留其它位）。 */
+static int write_bitfield(vd_debugger_t *dbg, unsigned long long unit_addr,
+                          unsigned bit_offset, unsigned bit_size,
+                          unsigned long long val)
+{
+    if (bit_size == 0 || bit_size > 64) return -1;
+    size_t need = (bit_offset + bit_size + 7) / 8;
+    if (need == 0) need = 1;
+    if (need > 8) need = 8;
+    unsigned char raw[8] = {0};
+    if (vd_read_mem(dbg, unit_addr, raw, need) != VD_OK) return -1;
+    unsigned long long word = 0;
+    for (size_t i = 0; i < need; ++i) word |= (unsigned long long)raw[i] << (8 * i);
+
+    unsigned long long mask = (bit_size == 64) ? ~0ULL : ((1ULL << bit_size) - 1);
+    word = (word & ~(mask << bit_offset)) | ((val & mask) << bit_offset);
+    for (size_t i = 0; i < need; ++i) raw[i] = (unsigned char)(word >> (8 * i));
+    return vd_write_mem(dbg, unit_addr, raw, need) == VD_OK ? 0 : -1;
+}
+
 /* 执行 location 表达式，输出结果描述 */
 typedef struct {
     int has_result;
@@ -369,6 +414,10 @@ static char *format_value(int encoding, unsigned long byte_size,
     return vd_xstrdup(buf);
 }
 
+/* 前向声明：map 的键值格式化会递归调用聚合摘要 */
+static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
+                              const vd_type_desc_t *td, int depth);
+
 /* 取当前选中帧的求值上下文：寄存器、相对 PC、所在函数 */
 static int frame_context(const vd_debugger_t *dbg, vd_regs_t *regs,
                          unsigned long *rel_pc, vd_func_desc_t **out_func)
@@ -406,14 +455,25 @@ static const char *split_path(const char *expr, char *base, size_t base_len,
 
 /* 从给定类型出发解析一段路径，支持 .field、->field 与 [index]（数组或指针索引）。
  * 开头的解引用已在调用方完成；type 是初始类型，nested 返回路径末端的类型。 */
+/* 路径解析结果：普通成员用 offset+encoding+byte_size；位域用 bit_size/bit_offset。 */
+typedef struct {
+    unsigned long offset;
+    int encoding;
+    unsigned long byte_size;
+    vd_type_desc_t *nested;
+    unsigned bit_size;
+    unsigned bit_offset;
+} vd_path_t;
+
 static int resolve_member_path_by_type(vd_type_desc_t *type, const char *path,
-                                       unsigned long *offset, int *encoding,
-                                       unsigned long *byte_size,
-                                       vd_type_desc_t **nested)
+                                       vd_path_t *out)
 {
-    *offset = 0;
-    *encoding = -1;
-    *byte_size = 0;
+    out->offset = 0;
+    out->encoding = -1;
+    out->byte_size = 0;
+    out->nested = type;
+    out->bit_size = 0;
+    out->bit_offset = 0;
     vd_type_desc_t *cur = type;
 
     while (path && *path) {
@@ -441,17 +501,17 @@ static int resolve_member_path_by_type(vd_type_desc_t *type, const char *path,
             }
             /* STL string 的 [i] 是 char 元素 */
             if (cur && cur->is_stl_string) {
-                *encoding = VD_ATE_signed_char;
-                *byte_size = 1;
+                out->encoding = VD_ATE_signed_char;
+                out->byte_size = 1;
                 cur = NULL;
                 path = close + 1;
                 continue;
             }
             if (!elem || !elem->elem_size) return -1;
             if (!dynamic && elem->elem_count && idx >= elem->elem_count) return -1;
-            *offset += idx * elem->elem_size;
-            *encoding = elem->elem_encoding;
-            *byte_size = elem->elem_size;
+            out->offset += idx * elem->elem_size;
+            out->encoding = elem->elem_encoding;
+            out->byte_size = elem->elem_size;
             cur = elem->elem_type;
             path = close + 1;
         } else {
@@ -469,29 +529,38 @@ static int resolve_member_path_by_type(vd_type_desc_t *type, const char *path,
                 }
             }
             if (!found) return -1;
-            *offset += found->offset;
-            *encoding = found->encoding;
-            *byte_size = found->byte_size;
-            cur = found->nested;
+            if (found->bit_size) {
+                /* 位域：bit_offset 相对包含该位域的结构体起始。
+                 * 若嵌套，父成员的字节偏移需折算进位偏移。 */
+                out->bit_offset = found->bit_offset + (unsigned long)out->offset * 8;
+                out->bit_size = found->bit_size;
+                out->encoding = found->encoding;
+                out->byte_size = found->byte_size;
+                cur = NULL;
+            } else {
+                out->offset += found->offset;
+                out->encoding = found->encoding;
+                out->byte_size = found->byte_size;
+                cur = found->nested;
+            }
             path = end;
         }
     }
-    *nested = cur;
+    out->nested = cur;
     return 0;
 }
 
-/* 沿成员路径解析出累计偏移与最终成员类型（从变量的类型出发） */
-static int resolve_member_path(const vd_var_desc_t *v, const char *path,
-                               unsigned long *offset, int *encoding,
-                               unsigned long *byte_size, vd_type_desc_t **nested)
+/* 沿成员路径解析出结果（从变量的类型出发） */
+static int resolve_member_path(const vd_var_desc_t *v, const char *path, vd_path_t *out)
 {
-    *offset = 0;
-    *encoding = v->encoding;
-    *byte_size = v->byte_size;
-    *nested = v->type;
+    out->offset = 0;
+    out->encoding = v->encoding;
+    out->byte_size = v->byte_size;
+    out->nested = v->type;
+    out->bit_size = 0;
+    out->bit_offset = 0;
     if (!path || !*path) return 0;
-    return resolve_member_path_by_type(v->type, path, offset, encoding,
-                                       byte_size, nested);
+    return resolve_member_path_by_type(v->type, path, out);
 }
 
 /* 从被调试进程读取 std::basic_string<char> 的内容并格式化为带引号字符串。
@@ -526,6 +595,76 @@ static char *format_stl_string(const vd_debugger_t *dbg, unsigned long long base
     return vd_xstrdup(out);
 }
 
+/* 格式化 pair<Key,Value> 节点中的 first/second，写入 buf。 */
+static void format_map_pair(const vd_debugger_t *dbg, unsigned long long pair_addr,
+                            const vd_type_desc_t *td, char *buf, size_t cap,
+                            size_t *used)
+{
+    const vd_member_desc_t *first = NULL, *second = NULL;
+    if (td) {
+        for (int i = 0; i < td->member_count; ++i) {
+            if (!first && td->members[i].name && strcmp(td->members[i].name, "first") == 0)
+                first = &td->members[i];
+            if (!second && td->members[i].name && strcmp(td->members[i].name, "second") == 0)
+                second = &td->members[i];
+        }
+    }
+    /* 回退布局：pair 的 first 在 0，second 在 8（int 键的典型布局） */
+    unsigned long first_off = first ? first->offset : 0;
+    unsigned long second_off = second ? second->offset : 8;
+
+    size_t room = cap - *used;
+    char *k = NULL, *v = NULL;
+    if (first && first->nested) {
+        k = format_aggregate(dbg, pair_addr + first_off, first->nested, 2);
+    } else if (first) {
+        int sgn = (first->encoding == VD_ATE_signed || first->encoding == VD_ATE_signed_char);
+        unsigned long long raw = first->bit_size
+            ? read_bitfield(dbg, pair_addr, first->bit_offset, first->bit_size, sgn)
+            : read_int(dbg, pair_addr + first_off, first->byte_size, sgn);
+        k = format_value(first->encoding, first->byte_size, raw);
+    } else {
+        unsigned long long raw = read_int(dbg, pair_addr, 4, 1);
+        k = format_value(VD_ATE_signed, 4, raw);
+    }
+
+    if (second && second->nested) {
+        v = format_aggregate(dbg, pair_addr + second_off, second->nested, 2);
+    } else if (second) {
+        int sgn = (second->encoding == VD_ATE_signed || second->encoding == VD_ATE_signed_char ||
+                   second->encoding == VD_ATE_float);
+        unsigned long long raw = second->bit_size
+            ? read_bitfield(dbg, pair_addr, second->bit_offset, second->bit_size, sgn)
+            : read_int(dbg, pair_addr + second_off, second->byte_size, sgn);
+        v = format_value(second->encoding, second->byte_size, raw);
+    } else {
+        v = vd_xstrdup("?");
+    }
+    snprintf(buf + *used, room, "%s => %s", k ? k : "?", v ? v : "?");
+    free(k);
+    free(v);
+    *used += strlen(buf + *used);
+}
+
+/* 中序遍历红黑树节点，把每个 pair 追加到 buf。maxnode 防止恶意/损坏指针导致死循环。 */
+static void map_walk(const vd_debugger_t *dbg, unsigned long long node,
+                     const vd_type_desc_t *td, char *buf, size_t cap,
+                     size_t *used, int *count, int depth)
+{
+    if (!node || depth > 64 || *count >= 32 || *used + 96 >= cap) return;
+    unsigned long long left = read_int(dbg, node + td->stl_map_left_off, sizeof(void *), 0);
+    unsigned long long right = read_int(dbg, node + td->stl_map_right_off, sizeof(void *), 0);
+    map_walk(dbg, left, td, buf, cap, used, count, depth + 1);
+    if (*used + 96 >= cap || *count >= 32) return;
+    if (*count > 0 && *used + 2 < cap) {
+        buf[(*used)++] = ','; buf[(*used)++] = ' ';
+    }
+    format_map_pair(dbg, node + td->stl_map_pair_off, td->stl_map_pair_type,
+                    buf, cap, used);
+    ++*count;
+    map_walk(dbg, right, td, buf, cap, used, count, depth + 1);
+}
+
 /* 聚合摘要：{x = 3, y = 7}；嵌套最多展开两层 */
 static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
                               const vd_type_desc_t *td, int depth)
@@ -538,6 +677,17 @@ static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
     /* std::basic_string<char>：显示为带引号的字符串 */
     if (td->is_stl_string)
         return format_stl_string(dbg, base, td);
+
+    /* std::map<K,V>：中序遍历红黑树，显示为 {k1 => v1, k2 => v2} */
+    if (td->is_stl_map) {
+        unsigned long long root = read_int(dbg, base + td->stl_map_root_off, sizeof(void *), 0);
+        buf[used++] = '{';
+        int count = 0;
+        map_walk(dbg, root, td, buf, sizeof(buf), &used, &count, 0);
+        if (used + 1 < sizeof(buf)) buf[used++] = '}';
+        buf[used] = '\0';
+        return vd_xstrdup(buf);
+    }
 
     /* std::vector：元素个数运行时由 _M_finish - _M_start 算出，
      * 元素大小/编码/类型借用 stl_elem_ptr（T* 的描述）。 */
@@ -618,7 +768,11 @@ static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
         } else {
             int sgn = (m->encoding == VD_ATE_signed || m->encoding == VD_ATE_signed_char ||
                        m->encoding == VD_ATE_float);
-            unsigned long long raw = read_int(dbg, base + m->offset, m->byte_size, sgn);
+            unsigned long long raw;
+            if (m->bit_size)
+                raw = read_bitfield(dbg, base, m->bit_offset, m->bit_size, sgn);
+            else
+                raw = read_int(dbg, base + m->offset, m->byte_size, sgn);
             char *val = format_value(m->encoding, m->byte_size, raw);
             snprintf(buf + used, room, "%s = %s", m->name, val);
             free(val);
@@ -645,10 +799,7 @@ static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
     if (eval_expr(dbg, regs, v, rel_pc, &res) != 0 || !res.has_result)
         return NULL;
 
-    unsigned long offset = 0;
-    int encoding = v->encoding;
-    unsigned long byte_size = v->byte_size;
-    vd_type_desc_t *nested = v->type;
+    vd_path_t pr;
     unsigned long long obj_addr;
 
     if (arrow) {
@@ -661,8 +812,7 @@ static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
         vd_type_desc_t *base_type = v->type;
         if (base_type->is_pointer && base_type->elem_type)
             base_type = base_type->elem_type;
-        if (resolve_member_path_by_type(base_type, path, &offset, &encoding,
-                                        &byte_size, &nested) != 0)
+        if (resolve_member_path_by_type(base_type, path, &pr) != 0)
             return NULL;
     } else {
         if (res.is_value)
@@ -681,18 +831,22 @@ static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
         /* STL string 的 [index]：先读 _M_p 指针作为字符基址 */
         if (path && path[0] == '[' && v->type && v->type->is_stl_string)
             obj_addr = read_int(dbg, obj_addr + v->type->stl_str_p_off, sizeof(void *), 0);
-        if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
+        if (resolve_member_path(v, path, &pr) != 0)
             return NULL;
     }
 
-    unsigned long long addr = obj_addr + offset;
-    if (encoding < 0 && nested)
-        return format_aggregate(dbg, addr, nested, 0);
+    unsigned long long addr = obj_addr + pr.offset;
+    if (pr.encoding < 0 && pr.nested)
+        return format_aggregate(dbg, addr, pr.nested, 0);
 
-    int sgn = (encoding == VD_ATE_signed || encoding == VD_ATE_signed_char ||
-               encoding == VD_ATE_float);
-    unsigned long long raw = read_int(dbg, addr, byte_size, sgn);
-    return format_value(encoding, byte_size, raw);
+    int sgn = (pr.encoding == VD_ATE_signed || pr.encoding == VD_ATE_signed_char ||
+               pr.encoding == VD_ATE_float);
+    unsigned long long raw;
+    if (pr.bit_size)
+        raw = read_bitfield(dbg, addr, pr.bit_offset, pr.bit_size, sgn);
+    else
+        raw = read_int(dbg, addr, pr.byte_size, sgn);
+    return format_value(pr.encoding, pr.byte_size, raw);
 }
 
 /* 在当前帧按名称求值局部变量/参数（支持 obj.field 路径） */
@@ -825,10 +979,7 @@ vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *va
     if (eval_expr(dbg, &regs, v, rel_pc, &res) != 0 || !res.has_result)
         return VD_ERR_NOTFOUND;
 
-    unsigned long offset = 0;
-    int encoding = v->encoding;
-    unsigned long byte_size = v->byte_size;
-    vd_type_desc_t *nested = NULL;
+    vd_path_t pr;
     unsigned long long obj_addr = res.value;
 
     if (arrow) {
@@ -840,8 +991,7 @@ vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *va
         vd_type_desc_t *base_type = v->type;
         if (base_type->is_pointer && base_type->elem_type)
             base_type = base_type->elem_type;
-        if (resolve_member_path_by_type(base_type, path, &offset, &encoding,
-                                        &byte_size, &nested) != 0)
+        if (resolve_member_path_by_type(base_type, path, &pr) != 0)
             return VD_ERR_NOTFOUND;
     } else {
         if (res.is_value) return VD_ERR_NOTSUP;   /* 寄存器中的标量暂不支持写入 */
@@ -855,13 +1005,26 @@ vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *va
         /* STL string 的 [index]：先读 _M_p 指针作为字符基址 */
         if (path && path[0] == '[' && v->type && v->type->is_stl_string)
             obj_addr = read_int(dbg, obj_addr + v->type->stl_str_p_off, sizeof(void *), 0);
-        if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
+        if (resolve_member_path(v, path, &pr) != 0)
             return VD_ERR_NOTFOUND;
     }
-    if (encoding < 0 || byte_size == 0 || byte_size > 16) return VD_ERR_NOTSUP;
+
+    unsigned long long addr = obj_addr + pr.offset;
+    if (pr.bit_size) {
+        /* 位域写入：parse_value 先按字节算出机器值，再按位读-改-写 */
+        unsigned char buf[16] = {0};
+        if (parse_value(pr.encoding, value, buf, pr.byte_size ? pr.byte_size : 4) != 0)
+            return VD_ERR_PARSE;
+        unsigned long long raw = 0;
+        size_t sz = pr.byte_size ? pr.byte_size : 4;
+        for (size_t i = 0; i < sz && i < 8; ++i) raw |= (unsigned long long)buf[i] << (8 * i);
+        return write_bitfield(dbg, addr, pr.bit_offset, pr.bit_size, raw) == 0
+                   ? VD_OK : VD_ERR_SYSCALL;
+    }
+    if (pr.encoding < 0 || pr.byte_size == 0 || pr.byte_size > 16) return VD_ERR_NOTSUP;
 
     unsigned char buf[16] = {0};
-    if (parse_value(encoding, value, buf, byte_size) != 0) return VD_ERR_PARSE;
-    return vd_write_mem(dbg, obj_addr + offset, buf, byte_size) == VD_OK
+    if (parse_value(pr.encoding, value, buf, pr.byte_size) != 0) return VD_ERR_PARSE;
+    return vd_write_mem(dbg, addr, buf, pr.byte_size) == VD_OK
                ? VD_OK : VD_ERR_SYSCALL;
 }
