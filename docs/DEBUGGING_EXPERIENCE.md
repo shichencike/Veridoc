@@ -164,12 +164,53 @@ STL 容器本质是"元素个数运行时可知的聚合类型"，复用数组�
 `v[i].field` 与结构体的 `obj.field` 走同一套逻辑。下一步若要覆盖 `std::string`、
 `std::map` 等，可为 `vd_type_desc_t` 增加更多容器语义分支。
 
+## 第六轮：C++ STL 字符串（`std::string`）
+
+### 被调试程序
+
+`tests/fixtures/string_demo.cpp`：`string short_s = "hi"`（SSO）、
+`string long_s = "..."`（53 字符堆分配）、空串，以及 `vector<string> names`。
+`g++ -g -O0` 编译，断点设在全部初始化完成后的第 11 行。
+
+### 实测结果
+
+| 场景 | 结果 |
+|---|---|
+| `print short_s` | `"hi"`，SSO 短串就地读取 |
+| `print long_s` | `"this is a long string that will not fit in SSO buffer"`，堆指针读取 |
+| `print empty_s` | `""` |
+| `print short_s[0]` | `104`（字符 'h'） |
+| `print names` | `["alice", "bob"]`，`vector<string>` 递归展开 |
+| `set short_s[0] = 72` | 写入后 `"Hi"` |
+
+> 实现要点：libstdc++ 的 `basic_string<char>` 里 `_M_p`（藏在 `_M_dataplus._Alloc_hider`
+> 两层嵌套中）始终指向字符数据首地址：SSO 时指向对象内 `obj+16` 的 `_M_local_buf`，
+> 堆分配时指向堆。`_M_string_length` 在对象 `+8`。因此**无需判定 SSO 也能正确读取**——
+> 只要读 `_M_p` 指向处、`_M_string_length` 个字节即可。定位 `_M_p` 需要让类型加载器递归进
+> 匿名成员（string 内部有个匿名 union），原来的 `load_members` 会跳过无名成员，已改为仍加载其
+> 类型但显示时跳过。`vector<string>` 能工作是因为 vector 的格式化递归调用了 string 的分支，
+> 不需要任何胶水代码。
+
+### 与 gdb 的对照
+
+gdb 的 `print s` 直接显示字符串内容。Veridoc 不调用 `_M_data()` 等成员函数、不执行被调试进程
+代码，仅凭 DWARF 偏移与 `ReadProcessMemory` 级的内存读取得到同样结果，在被调试进程处于断点
+停住状态时更安全可靠。
+
+### 结论
+
+`std::string` 与 `std::vector` 一样，都是"内部指针 + 元数据"的聚合类型，纳入统一类型树后，
+自然获得路径组合能力（`vector<string>` 无需额外代码）。至此 C++ 日常调试最常见的两类容器
+都已覆盖。
+
 ## 已知边界（实测）
 
-- 复合类型已支持 C/C++ 结构体/类/联合体、数组与 `std::vector` 的展开（嵌套路径、
-  `ptr->field`、`this->field`、`arr[i]`、`p[i]`、`v[i]` 与聚合摘要），但多维数组索引、
-  其他 STL 容器（`std::string`、`std::map`、`std::list` 等）仍需专门解析；DWARF 复杂 location
-  操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
+- 复合类型已支持 C/C++ 结构体/类/联合体、数组、`std::vector` 与 `std::string` 的展开（嵌套路径、
+  `ptr->field`、`this->field`、`arr[i]`、`p[i]`、`v[i]`、`s[i]` 与聚合摘要），但多维数组索引、
+  其他 STL 容器（`std::map`、`std::list`、`std::unordered_map` 等）仍需专门解析；DWARF 复杂
+  location 操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
+- `std::string` 目前按 `basic_string<char>`（`char` 元素）处理，`std::wstring`/`u16string`/
+  `u32string` 等宽字符特化暂不支持；libc++ 的 string 内部布局不同，回退按偏移 16 处理但不保证正确。
 - 位于寄存器中的变量不支持 `set`（返回"暂不支持"），需要编译器把变量 spill 到栈。
 - MSVC 的 PDB 调试信息不支持；Windows 走 PE 内嵌 DWARF（MinGW `-g`）。
 - 多线程程序仅跟踪当前线程，未实现线程切换。

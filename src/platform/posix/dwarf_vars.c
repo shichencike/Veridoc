@@ -284,26 +284,49 @@ static int find_member_rec(vd_type_desc_t *td, unsigned long base,
     return 0;
 }
 
-/* 把 std::vector 的聚合类型补充为容器语义：定位 _M_start/_M_finish，
- * 元素类型借用 _M_start 指针类型的 elem_* 字段。 */
+/* 识别 std::basic_string<char,...>，但不匹配 basic_string_view。
+ * libstdc++ 与 libc++ 的名字都含 "basic_string<char"。 */
+static int is_basic_string_name(const char *name)
+{
+    return name && strstr(name, "basic_string<char") &&
+           !strstr(name, "basic_string_view");
+}
+
+/* 把聚合类型补充为 STL 容器语义：
+ * - std::vector：定位 _M_start/_M_finish，元素类型借用 _M_start 指针类型；
+ * - std::basic_string<char>：定位 _M_p/_M_string_length/_M_local_buf。 */
 static void setup_stl_container(vd_type_desc_t *td)
 {
     if (!td || !td->name) return;
-    int is_vector = (strstr(td->name, "vector<") != NULL);
-    if (!is_vector) return;
 
-    unsigned long start_off = 0, finish_off = 0;
-    vd_member_desc_t *start = NULL, *finish = NULL;
-    if (!find_member_rec(td, 0, "_M_start", &start_off, &start, 0) ||
-        !find_member_rec(td, 0, "_M_finish", &finish_off, &finish, 0))
+    if (strstr(td->name, "vector<")) {
+        unsigned long start_off = 0, finish_off = 0;
+        vd_member_desc_t *start = NULL, *finish = NULL;
+        if (!find_member_rec(td, 0, "_M_start", &start_off, &start, 0) ||
+            !find_member_rec(td, 0, "_M_finish", &finish_off, &finish, 0))
+            return;
+        if (!start->nested || !start->nested->is_pointer) return;
+        td->is_stl_vector = 1;
+        td->stl_begin_off = start_off;
+        td->stl_end_off = finish_off;
+        td->stl_elem_ptr = start->nested;   /* 借用，不单独释放 */
         return;
-    /* _M_start 的类型是 typedef pointer -> T*，解引用后为 is_pointer 描述 */
-    if (!start->nested || !start->nested->is_pointer) return;
+    }
 
-    td->is_stl_vector = 1;
-    td->stl_begin_off = start_off;
-    td->stl_end_off = finish_off;
-    td->stl_elem_ptr = start->nested;   /* 借用，不单独释放 */
+    if (is_basic_string_name(td->name)) {
+        unsigned long p_off = 0, len_off = 0, local_off = 0;
+        vd_member_desc_t *p = NULL, *len = NULL, *local = NULL;
+        if (!find_member_rec(td, 0, "_M_p", &p_off, &p, 0) ||
+            !find_member_rec(td, 0, "_M_string_length", &len_off, &len, 0))
+            return;
+        /* SSO 缓冲：libstdc++ 是 _M_local_buf，libc++ 是 __l.__s / __data；
+         * 找不到时用 size 表典型偏移 16 作为回退。 */
+        int has_local = find_member_rec(td, 0, "_M_local_buf", &local_off, &local, 0);
+        td->is_stl_string = 1;
+        td->stl_str_p_off = p_off;
+        td->stl_str_len_off = len_off;
+        td->stl_str_local_off = has_local ? local_off : 16;
+    }
 }
 
 /* 读取数组元素个数：优先 DW_AT_count，否则 upper_bound + 1；多维数组累乘 */
@@ -366,7 +389,8 @@ static void load_members(Dwarf_Debug dw, Dwarf_Die die, vd_type_desc_t *td,
                 dwarf_formstring(na, &name, &err);
                 if (name) m.name = vd_xstrdup(name);
             }
-            if (!m.name) goto next_sibling;   /* 匿名成员/位域暂跳过 */
+            /* 匿名成员（如 std::string 的匿名 union）仍加载其类型，
+             * 使 find_member_rec 能递归进去；显示时 format_aggregate 会跳过 name=NULL。 */
         }
 
         Dwarf_Attribute ta = 0;

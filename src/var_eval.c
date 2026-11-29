@@ -439,6 +439,14 @@ static int resolve_member_path_by_type(vd_type_desc_t *type, const char *path,
                 elem = cur->stl_elem_ptr;
                 dynamic = 1;
             }
+            /* STL string 的 [i] 是 char 元素 */
+            if (cur && cur->is_stl_string) {
+                *encoding = VD_ATE_signed_char;
+                *byte_size = 1;
+                cur = NULL;
+                path = close + 1;
+                continue;
+            }
             if (!elem || !elem->elem_size) return -1;
             if (!dynamic && elem->elem_count && idx >= elem->elem_count) return -1;
             *offset += idx * elem->elem_size;
@@ -486,6 +494,38 @@ static int resolve_member_path(const vd_var_desc_t *v, const char *path,
                                        byte_size, nested);
 }
 
+/* 从被调试进程读取 std::basic_string<char> 的内容并格式化为带引号字符串。
+ * _M_p 始终指向字符数据首地址（SSO 时指向对象内 local_buf，堆分配时指向堆），
+ * _M_string_length 给出长度；因此无需执行任何被调试进程代码。 */
+static char *format_stl_string(const vd_debugger_t *dbg, unsigned long long base,
+                               const vd_type_desc_t *td)
+{
+    unsigned long long p = read_int(dbg, base + td->stl_str_p_off, sizeof(void *), 0);
+    unsigned long long len = read_int(dbg, base + td->stl_str_len_off, sizeof(void *), 0);
+    if (!p || len > 4096) return vd_xstrdup(len ? "\"<无法读取>\"" : "\"\"");
+
+    size_t n = (size_t)len;
+    char raw[512];
+    size_t cap = sizeof(raw) - 1;
+    int truncated = (n > cap);
+    if (truncated) n = cap;
+    memset(raw, 0, sizeof(raw));
+    if (n && vd_read_mem(dbg, p, raw, n) != VD_OK)
+        return vd_xstrdup("\"<无法读取>\"");
+
+    char out[540];
+    size_t used = 0;
+    out[used++] = '"';
+    memcpy(out + used, raw, n);
+    used += n;
+    if (truncated && used + 3 < sizeof(out)) {
+        out[used++] = '.'; out[used++] = '.'; out[used++] = '.';
+    }
+    out[used++] = '"';
+    out[used] = '\0';
+    return vd_xstrdup(out);
+}
+
 /* 聚合摘要：{x = 3, y = 7}；嵌套最多展开两层 */
 static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
                               const vd_type_desc_t *td, int depth)
@@ -494,6 +534,10 @@ static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
 
     char buf[512];
     size_t used = 0;
+
+    /* std::basic_string<char>：显示为带引号的字符串 */
+    if (td->is_stl_string)
+        return format_stl_string(dbg, base, td);
 
     /* std::vector：元素个数运行时由 _M_finish - _M_start 算出，
      * 元素大小/编码/类型借用 stl_elem_ptr（T* 的描述）。 */
@@ -634,6 +678,9 @@ static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
         /* STL vector 的 [index]：先读 _M_start 指针作为元素基址 */
         if (path && path[0] == '[' && v->type && v->type->is_stl_vector)
             obj_addr = read_int(dbg, obj_addr + v->type->stl_begin_off, sizeof(void *), 0);
+        /* STL string 的 [index]：先读 _M_p 指针作为字符基址 */
+        if (path && path[0] == '[' && v->type && v->type->is_stl_string)
+            obj_addr = read_int(dbg, obj_addr + v->type->stl_str_p_off, sizeof(void *), 0);
         if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
             return NULL;
     }
@@ -805,6 +852,9 @@ vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *va
         /* STL vector 的 [index]：先读 _M_start 指针作为元素基址 */
         if (path && path[0] == '[' && v->type && v->type->is_stl_vector)
             obj_addr = read_int(dbg, obj_addr + v->type->stl_begin_off, sizeof(void *), 0);
+        /* STL string 的 [index]：先读 _M_p 指针作为字符基址 */
+        if (path && path[0] == '[' && v->type && v->type->is_stl_string)
+            obj_addr = read_int(dbg, obj_addr + v->type->stl_str_p_off, sizeof(void *), 0);
         if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
             return VD_ERR_NOTFOUND;
     }

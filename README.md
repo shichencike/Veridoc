@@ -29,6 +29,7 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **变量查看与写入**：`info locals` 一次列出当前帧全部可见变量，`set <变量> = <值>` 按 DWARF 位置写回进程内存（支持十进制、十六进制与浮点）
 - **复合类型展开**：结构体/类显示为聚合摘要 `{x = 3, y = 7}`，数组显示为 `[10, 20, 30, 40]`；支持 `obj.field`、`obj.sub.field`、`ptr->field`、`this->field`、`arr[i]`、`obj.arr[i].field` 与 `p[i]` 路径读写；继承基类偏移按 DWARF 累加
 - **STL 容器**：`std::vector<T>` 显示为 `[10, 20, 30]`，元素个数运行时由 `_M_finish - _M_start` 算出；支持 `v[i]`、`v[i].field` 读写，元素可为基础类型、浮点或结构体；沿继承链提取内部指针，无需 libstdc++ 运行时
+- **STL 字符串**：`std::string` 显示为带引号的 `"text"`，自动区分 SSO 短串与堆分配长串，支持 `s[i]` 字符索引与 `vector<string>` 展开；纯 DWARF + 内存读取，不执行被调试进程代码
 - **调用栈回溯**：基于帧指针链，显示层级、地址、函数名与源码位置
 - **统一反汇编**：基于 Capstone，三平台一致，逐条指令带地址输出
 - **精确文档**：`help <命令>` 给出用法、说明与示例，与实际实现逐一对应
@@ -121,11 +122,14 @@ veridoc> print this->value_    # C++ 成员函数的 this->field
 veridoc> print nums[2]         # 数组元素（也支持 p[i]、arr[i].field）
 veridoc> print v               # std::vector 显示为 [10, 20, 30]
 veridoc> print v[1]            # vector 元素（也支持 v[i].field）
+veridoc> print s               # std::string 显示为 "text"（含 SSO/堆）
+veridoc> print s[0]            # 字符串字符索引
 veridoc> info locals           # 列出当前帧全部局部变量
 veridoc> set n = 10            # 修改局部变量（支持十六进制/浮点）
 veridoc> set p.x = 42          # 修改成员（也支持 ptr->field / this->field）
 veridoc> set nums[2] = 99      # 修改数组元素
 veridoc> set v[1] = 99         # 修改 vector 元素
+veridoc> set s[0] = 72         # 修改字符串字符
 veridoc> info break            # 查看断点列表
 veridoc> delete 1              # 删除 1 号断点
 veridoc> help break            # 查看 break 命令的精确文档
@@ -161,17 +165,17 @@ veridoc> quit                  # 退出
 ## 测试与 CI
 
 ```bash
-./tests/run_tests.sh              # Linux 端到端测试（61 项）
+./tests/run_tests.sh              # Linux 端到端测试（67 项）
 ./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写（共 61 项）。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引（共 67 项）。
 
 GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
 
 | Job | 内容 |
 | --- | --- |
-| `linux-full` | 完整依赖构建 + 61 项端到端测试 |
+| `linux-full` | 完整依赖构建 + 67 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
 | `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
@@ -181,7 +185,7 @@ GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线�
 
 推送 `v*` 标签时，`release.yml` 会自动构建 Linux / Windows 二进制并创建 GitHub Release。
 
-实战调试记录（C++、真实开源项目 Lua 5.4、结构体/类/数组与 STL 容器展开，含与 gdb 的对照）：[docs/DEBUGGING_EXPERIENCE.md](docs/DEBUGGING_EXPERIENCE.md)
+实战调试记录（C++、真实开源项目 Lua 5.4、结构体/类/数组与 STL 容器/vector/string 展开，含与 gdb 的对照）：[docs/DEBUGGING_EXPERIENCE.md](docs/DEBUGGING_EXPERIENCE.md)
 
 ## 作为库使用
 
@@ -247,6 +251,7 @@ tests/
 | 局部变量求值 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
 | 复合类型/数组元素展开 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
 | STL 容器 (`std::vector`) | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
+| STL 字符串 (`std::string`) | ✓ (DWARF，含 SSO) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
 | 命令行补全 | ✓ (readline) | ✓ | ✗ (fgets) |
 
 > Windows 的源码行号与局部变量求值需在 MSYS2/MinGW 安装 libdwarf 并用 `-DVD_WINDOWS_DWARF=ON` 构建；MinGW 编译时加 `-g` 即可把 DWARF 段嵌入 PE。MSVC 的 PDB 调试信息暂不支持。地址统一按 64 位处理，兼容 Windows LLP64。

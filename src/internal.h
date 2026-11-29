@@ -137,6 +137,11 @@ typedef struct vd_type_desc {
     int is_stl_vector;
     unsigned long stl_begin_off, stl_end_off;
     struct vd_type_desc *stl_elem_ptr;
+
+    /* STL 字符串（std::basic_string<char>）：_M_p 指向字符数据，
+     * _M_string_length 是长度；SSO 时 _M_p 指向对象内 obj+stl_str_local_off。 */
+    int is_stl_string;
+    unsigned long stl_str_p_off, stl_str_len_off, stl_str_local_off;
 } vd_type_desc_t;
 
 /* 变量描述 */

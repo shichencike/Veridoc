@@ -138,8 +138,10 @@ static const vd_doc_t g_docs[] = {
         "数组显示为 [10, 20, 30, 40]，可用 arr[i]、obj.arr[i]、arr[i].field 与指针 p[i] 访问元素；"
         "C++ 标准库容器 std::vector<T> 显示为 [10, 20, 30]，元素个数运行时由内部指针差算出，"
         "支持 v[i] 与 v[i].field（含 vector<double>、vector<struct> 与空 vector）；"
+        "std::string 显示为带引号的 \"text\"，自动区分 SSO 短串与堆分配长串，"
+        "支持 s[i] 字符索引，vector<string> 也能逐元素展开；"
         "(4) 函数/符号地址。局部变量需可执行文件带 -g 调试信息。",
-        "veridoc> print rax\nveridoc> print n\nveridoc> print p\nveridoc> print nums[2]\nveridoc> print pts[1].x\nveridoc> print v\nveridoc> print v[1]\nveridoc> print items[0].weight\nveridoc> print this->value_\nveridoc> print factorial"
+        "veridoc> print rax\nveridoc> print n\nveridoc> print p\nveridoc> print nums[2]\nveridoc> print pts[1].x\nveridoc> print v\nveridoc> print v[1]\nveridoc> print items[0].weight\nveridoc> print s\nveridoc> print s[0]\nveridoc> print this->value_\nveridoc> print factorial"
     },
     {
         "info locals",
@@ -156,9 +158,9 @@ static const vd_doc_t g_docs[] = {
         "set <变量> = <值>",
         "在当前选中栈帧中按 DWARF location 定位变量并写入被调试进程内存。"
         "值支持十进制、0x 前缀十六进制、负数与浮点数；浮点变量按 IEEE-754 编码。"
-        "等号两侧允许空白。支持 obj.field / obj.sub.field、ptr->field、this->field、arr[i] 与 v[i] 形式的写入。"
+        "等号两侧允许空白。支持 obj.field / obj.sub.field、ptr->field、this->field、arr[i]、v[i] 与 s[i] 形式的写入。"
         "位于寄存器中的标量变量暂不支持写入。",
-        "veridoc> set n = 10\nveridoc> set result = 0x2a\nveridoc> set x = -3.5\nveridoc> set p.x = 42\nveridoc> set nums[2] = 99\nveridoc> set v[1] = 99\nveridoc> set this->value_ = 9"
+        "veridoc> set n = 10\nveridoc> set result = 0x2a\nveridoc> set x = -3.5\nveridoc> set p.x = 42\nveridoc> set nums[2] = 99\nveridoc> set v[1] = 99\nveridoc> set s[0] = 72\nveridoc> set this->value_ = 9"
     },
     {
         "where",

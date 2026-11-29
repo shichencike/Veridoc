@@ -165,6 +165,20 @@ else
     echo "  跳过（未安装 g++）"
 fi
 
+echo "[测试 16] STL string 显示（SSO/堆/空串）与字符索引"
+if command -v g++ >/dev/null 2>&1; then
+    g++ -g -O0 -o build-cmake/string-test tests/fixtures/string_demo.cpp || exit 1
+    OUT=$(printf 'break string_demo.cpp:11\nrun\ncontinue\nprint short_s\nprint long_s\nprint empty_s\nprint short_s[0]\nprint names\nset short_s[0] = 72\nprint short_s\nquit\n' | timeout 20 ./veridoc build-cmake/string-test 2>&1)
+    check "SSO 短字符串" "$OUT" "short_s = \"hi\""
+    check "堆分配长字符串" "$OUT" "long_s = \"this is a long string that will not fit in SSO buffer\""
+    check "空字符串" "$OUT" "empty_s = \"\""
+    check "string 字符索引" "$OUT" "short_s\[0\] = 104"
+    check "vector<string> 组合展开" "$OUT" "names = \[\"alice\", \"bob\"\]"
+    check "string 字符写入并读回" "$OUT" "short_s = \"Hi\""
+else
+    echo "  跳过（未安装 g++）"
+fi
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
