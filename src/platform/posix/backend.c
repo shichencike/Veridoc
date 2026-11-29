@@ -293,41 +293,56 @@ int vd_wait(vd_debugger_t *dbg)
         ptrace(PTRACE_SETREGS, (pid_t)dbg->pid, NULL, &regs);
         dbg->stop_addr = bp->addr;
 
+        int skip = 0;
         if (bp->condition && *bp->condition) {
             /* 用命中处的实时寄存器求值：清掉可能残留的选帧上下文 */
             vd_frame_reset(dbg);
             int truth = 0;
-            if (vd_eval_condition(dbg, bp->condition, &truth) == 0 && !truth) {
-                /* 条件不成立：单步越过当前指令，重新布断点后继续运行 */
-                if (ptrace(PTRACE_SINGLESTEP, (pid_t)dbg->pid, NULL, NULL) < 0) {
-                    dbg->running = 0;
-                    return VD_ERR_SYSCALL;
-                }
-                for (;;) {
-                    int st2;
-                    pid_t r2;
-                    do { r2 = waitpid((pid_t)dbg->pid, &st2, 0); }
-                    while (r2 < 0 && errno == EINTR);
-                    if (r2 < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
-                    if (WIFEXITED(st2) || WIFSIGNALED(st2)) {
-                        dbg->running = 0; dbg->stop_signal = 0; return 0;
-                    }
-                    if (!WIFSTOPPED(st2)) return VD_ERR_STATE;
-                    if (WSTOPSIG(st2) == SIGTRAP) break;  /* 单步完成 */
-                    /* 单步期间收到其它信号：原样转发后继续等待 */
-                    ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL,
-                           (void *)(long)WSTOPSIG(st2));
-                }
-                vd_bp_insert_byte(dbg, bp);
-                if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0) {
-                    dbg->running = 0;
-                    return VD_ERR_SYSCALL;
-                }
-                continue;
-            }
-            /* 条件无法求值（变量不可见/语法错误）：按命中处理，避免跑飞 */
+            if (vd_eval_condition(dbg, bp->condition, &truth) == 0 && !truth)
+                skip = 1;               /* 条件不成立 */
             vd_frame_reset(dbg);
         }
+        /* until 进行中：跳过当前行断点的重复命中，直到到达目标行 */
+        if (!skip && dbg->until_skip_addr && bp->addr == dbg->until_skip_addr)
+            skip = 1;
+
+        if (skip) {
+            /* 单步越过当前指令，重新布断点后继续运行 */
+            if (ptrace(PTRACE_SINGLESTEP, (pid_t)dbg->pid, NULL, NULL) < 0) {
+                dbg->running = 0;
+                return VD_ERR_SYSCALL;
+            }
+            for (;;) {
+                int st2;
+                pid_t r2;
+                do { r2 = waitpid((pid_t)dbg->pid, &st2, 0); }
+                while (r2 < 0 && errno == EINTR);
+                if (r2 < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
+                if (WIFEXITED(st2) || WIFSIGNALED(st2)) {
+                    dbg->running = 0; dbg->stop_signal = 0; return 0;
+                }
+                if (!WIFSTOPPED(st2)) return VD_ERR_STATE;
+                if (WSTOPSIG(st2) == SIGTRAP) break;  /* 单步完成 */
+                /* 单步期间收到其它信号：原样转发后继续等待 */
+                ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL,
+                       (void *)(long)WSTOPSIG(st2));
+            }
+            vd_bp_insert_byte(dbg, bp);
+            if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0) {
+                dbg->running = 0;
+                return VD_ERR_SYSCALL;
+            }
+            continue;
+        }
+
+        /* 一次性断点（tbreak / until）：命中后从表中删除。
+           此时字节已恢复、RIP 已回退，删除仅移除条目，不再动内存。 */
+        if (bp->temporary) {
+            int idx = (int)(bp - dbg->bps) + 1;   /* 1 起编号 */
+            vd_bp_common_remove(dbg, idx);
+        }
+        /* 已停在某个断点，until 的跳过语义结束 */
+        dbg->until_skip_addr = 0;
         return dbg->stop_signal;
     }
 }

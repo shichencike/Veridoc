@@ -43,6 +43,7 @@ typedef struct vd_breakpoint {
     int enabled;             /* 1 = 启用 */
     int activated;           /* 1 = 已写入进程内存（内部使用） */
     int hit_count;           /* 命中次数 */
+    int temporary;           /* 1 = 一次性断点，命中后自动删除（tbreak / until 用） */
 } vd_breakpoint_t;
 
 /* ------------------------------------------------------------------ */
@@ -142,6 +143,12 @@ pid_t vd_pid(const vd_debugger_t *dbg);
 
 /** 在位置（函数名 / 十六进制地址 / 文件:行）设置断点。 */
 vd_status_t vd_break(vd_debugger_t *dbg, const char *location);
+
+/** 设置一次性断点：命中一次后自动删除（tbreak / until 内部使用）。 */
+vd_status_t vd_break_temp(vd_debugger_t *dbg, const char *location);
+
+/** 运行到当前行之后（跳出循环）/ 运行到指定位置。spec 语义同 list。 */
+vd_status_t vd_until(vd_debugger_t *dbg, const char *spec);
 
 /** 设置条件断点：仅当 condition 在当前帧求值为真时才停下。 */
 vd_status_t vd_break_cond(vd_debugger_t *dbg, const char *location,

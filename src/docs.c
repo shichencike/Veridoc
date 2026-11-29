@@ -126,6 +126,22 @@ static const vd_doc_t g_docs[] = {
         "veridoc> next"
     },
     {
+        "tbreak",
+        "设置一次性断点",
+        "tbreak <函数名|0x地址|文件:行号>",
+        "与 break 相同，但命中一次后自动删除，适合只关心第一次命中的场景。"
+        "在 info break 中状态显示为“一次性”。",
+        "veridoc> tbreak main\nveridoc> tbreak demo.c:20"
+    },
+    {
+        "until",
+        "运行到当前行之后（跳出循环）",
+        "until [行号|文件:行号|函数名]",
+        "不带参数时，在当前函数内运行到行号大于当前行的下一条语句，用于一步跳出循环；"
+        "若当前已是函数最后一行则等价于 finish。带参数时运行到指定位置（内部用一次性断点实现）。",
+        "veridoc> until\nveridoc> until demo.c:30"
+    },
+    {
         "finish",
         "运行到当前函数返回",
         "finish",

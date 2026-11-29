@@ -376,22 +376,34 @@ int vd_wait(vd_debugger_t *dbg)
                         dbg->stop_addr = bp_addr;
                         dbg->stop_signal = 5; /* SIGTRAP 等价 */
 
+                        int skip = 0;
                         if (bp->condition && *bp->condition) {
                             vd_frame_reset(dbg);
                             int truth = 0;
                             if (vd_eval_condition(dbg, bp->condition, &truth) == 0 &&
-                                !truth) {
-                                /* 条件不成立：单步越过，重插断点后继续等待 */
-                                set_single_step(dbg, 1);
-                                ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId,
-                                                   DBG_CONTINUE);
-                                if (vd_win_consume_single_step(dbg) != 0)
-                                    return dbg->stop_signal;
-                                vd_bp_insert_byte(dbg, bp);
-                                continue;
-                            }
+                                !truth)
+                                skip = 1;
                             vd_frame_reset(dbg);
                         }
+                        if (!skip && dbg->until_skip_addr && bp_addr == dbg->until_skip_addr)
+                            skip = 1;
+
+                        if (skip) {
+                            /* 单步越过，重插断点后继续等待 */
+                            set_single_step(dbg, 1);
+                            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId,
+                                               DBG_CONTINUE);
+                            if (vd_win_consume_single_step(dbg) != 0)
+                                return dbg->stop_signal;
+                            vd_bp_insert_byte(dbg, bp);
+                            continue;
+                        }
+                        /* 一次性断点：命中后删除（字节已恢复、RIP 已回退） */
+                        if (bp->temporary) {
+                            int idx = (int)(bp - dbg->bps) + 1;
+                            vd_bp_common_remove(dbg, idx);
+                        }
+                        dbg->until_skip_addr = 0;
                         ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
                         return dbg->stop_signal;
                     }

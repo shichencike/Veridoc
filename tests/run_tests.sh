@@ -286,6 +286,22 @@ OUT=$(printf 'load build-cmake/crash-test\nlist\nlist nosuchfunc\nquit\n' | time
 check "未运行 list 给出提示" "$OUT" "程序未运行"
 check "未知函数 list 报错" "$OUT" "无法定位源码"
 
+echo "[测试 25] until 跳出循环与 tbreak 一次性断点"
+OUT=$(printf 'break cond_demo.c:8\nrun\ncontinue\nuntil\nwhere\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "until 跳出循环到函数末尾" "$OUT" "cond_demo.c:10"
+check "until 执行成功" "$OUT" "已运行到目标位置"
+
+OUT=$(printf 'break cond_demo.c:8\nrun\ncontinue\nuntil\ninfo break\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "until 后临时断点已删除" "$OUT" "cond_demo.c:8"
+check "until 保留原有永久断点" "$OUT" "启用"
+
+OUT=$(printf 'break sum_upto\nrun\ncontinue\nuntil cond_demo.c:10\nwhere\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "until 带位置参数" "$OUT" "cond_demo.c:10"
+
+OUT=$(printf 'tbreak cond_demo.c:8\nrun\ninfo break\ncontinue\ninfo break\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "tbreak 状态显示为一次性" "$OUT" "一次性"
+check "tbreak 命中后自动删除" "$OUT" "当前没有断点"
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

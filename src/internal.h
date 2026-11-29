@@ -233,6 +233,9 @@ struct vd_debugger {
     char *list_file;         /* 上次列出的文件路径 */
     int list_line;           /* 上次列出的中心行（0 = 尚无） */
 
+    /* until 期间要跳过的断点地址（循环体内断点会被反复命中） */
+    unsigned long long until_skip_addr;
+
     /* 当前选中栈帧（0 = 栈顶）；saved_regs 是该帧求值上下文 */
     int cur_frame;
     int frame_regs_valid;

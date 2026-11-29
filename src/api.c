@@ -81,6 +81,83 @@ vd_status_t vd_break_cond(vd_debugger_t *dbg, const char *location,
     return VD_OK;
 }
 
+vd_status_t vd_break_temp(vd_debugger_t *dbg, const char *location)
+{
+    if (!dbg || !location) return VD_ERR_INVAL;
+    int before = dbg->bp_count;
+    if (vd_break(dbg, location) != VD_OK) return VD_ERR_NOTFOUND;
+    /* 仅在新建条目时标记为一次性；复用已有永久断点时保持原样，避免误删 */
+    if (dbg->bp_count > before)
+        dbg->bps[dbg->bp_count - 1].temporary = 1;
+    return VD_OK;
+}
+
+/* 在行号表中查找：地址严格大于 from_rel、行号严格大于 from_line、
+   且与 from_file 同文件的最小地址。返回 0 表示没有（已在函数末尾）。 */
+static unsigned long until_next_line(const vd_debugger_t *dbg,
+                                     unsigned long from_rel, int from_line,
+                                     const char *from_file)
+{
+    const char *base = strrchr(from_file, '/');
+    base = base ? base + 1 : from_file;
+
+    unsigned long best = 0;
+    for (int i = 0; i < dbg->line_count; ++i) {
+        const vd_line_entry_t *e = &dbg->lines[i];
+        if (e->addr <= from_rel) continue;
+        if (e->line <= from_line) continue;
+        const char *fb = strrchr(e->file, '/');
+        fb = fb ? fb + 1 : e->file;
+        if (strcmp(fb, base) != 0) continue;
+        if (best == 0 || e->addr < best) best = e->addr;
+    }
+    return best;
+}
+
+vd_status_t vd_until(vd_debugger_t *dbg, const char *spec)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+
+    /* 带位置参数：等价于“临时断点 + 继续” */
+    if (spec && *spec) {
+        if (vd_break_temp(dbg, spec) != VD_OK) return VD_ERR_NOTFOUND;
+        return vd_continue(dbg);
+    }
+
+    /* 无参数：运行到当前行之后（跳出循环） */
+    vd_regs_t regs;
+    if (vd_get_regs(dbg, &regs) != VD_OK) return VD_ERR_SYSCALL;
+
+    char file[512] = {0};
+    int cur_line = 0;
+    if (vd_addr_to_line(dbg, regs.rip, file, sizeof(file), &cur_line) != VD_OK ||
+        cur_line <= 0) {
+        /* 无行号信息：退化为 finish（跑完当前函数） */
+        return vd_finish(dbg);
+    }
+
+    unsigned long cur_rel = (unsigned long)(regs.rip - dbg->load_base);
+    unsigned long target = until_next_line(dbg, cur_rel, cur_line, file);
+    if (target == 0) {
+        /* 已是函数最后一行：跑完当前函数 */
+        dbg->until_skip_addr = 0;
+        return vd_finish(dbg);
+    }
+
+    /* 记录当前行断点地址：until 期间它在循环中会被反复命中，需要跳过 */
+    vd_breakpoint_t *curbp = vd_bp_common_find_by_addr(dbg, regs.rip);
+    dbg->until_skip_addr = curbp ? curbp->addr : 0;
+
+    char loc[64];
+    snprintf(loc, sizeof(loc), "0x%llx",
+             (unsigned long long)target + dbg->load_base);
+    if (vd_break_temp(dbg, loc) != VD_OK) {
+        dbg->until_skip_addr = 0;
+        return VD_ERR_SYSCALL;
+    }
+    return vd_continue(dbg);
+}
+
 vd_status_t vd_watch(vd_debugger_t *dbg, const char *expr, int type)
 {
     if (!dbg || !expr || !*expr) return VD_ERR_INVAL;

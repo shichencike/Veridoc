@@ -122,6 +122,27 @@ static void cmd_break(const char *arg)
         print_error("无法设置断点（符号未找到或位置无效）");
 }
 
+static void cmd_tbreak(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: tbreak <函数名|0x地址|文件:行号>\n"); return; }
+    if (vd_break_temp(g_dbg, arg) == VD_OK)
+        printf(COLOR_GREEN "✓ " COLOR_RESET "一次性断点已设置: %s\n", arg);
+    else
+        print_error("无法设置断点（符号未找到或位置无效）");
+}
+
+static void cmd_until(const char *arg)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    vd_status_t st = vd_until(g_dbg, arg);
+    if (st == VD_OK)
+        printf("已运行到目标位置。\n");
+    else if (st == VD_ERR_NOTFOUND)
+        print_error("无法定位目标位置");
+    else
+        print_error("until 失败");
+}
+
 static void cmd_info_break(void)
 {
     int count = 0;
@@ -133,12 +154,16 @@ static void cmd_info_break(void)
            "----", "------------------", "------------------------", "--------",
            "----------------------------", "------");
     for (int i = 0; i < count; ++i) {
+        char state[32];
+        if (!bps[i].enabled) snprintf(state, sizeof(state), "禁用");
+        else if (bps[i].temporary) snprintf(state, sizeof(state), "一次性");
+        else snprintf(state, sizeof(state), "启用");
         printf("%-4d 0x%-16llx %-24s %-8d %-28s %s\n",
                i + 1, bps[i].addr,
                bps[i].location ? bps[i].location : "-",
                bps[i].hit_count,
                bps[i].condition ? bps[i].condition : "-",
-               bps[i].enabled ? "启用" : "禁用");
+               state);
     }
 }
 
@@ -613,6 +638,8 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "run") == 0) cmd_run(arg);
     else if (strcmp(cmd, "break") == 0) cmd_break(arg);
     else if (strcmp(cmd, "b") == 0) cmd_break(arg);
+    else if (strcmp(cmd, "tbreak") == 0 || strcmp(cmd, "tb") == 0) cmd_tbreak(arg);
+    else if (strcmp(cmd, "until") == 0 || strcmp(cmd, "u") == 0) cmd_until(arg);
     else if (strcmp(cmd, "watch") == 0) cmd_watch(arg);
     else if (strcmp(cmd, "rwatch") == 0) cmd_rwatch(arg);
     else if (strcmp(cmd, "awatch") == 0) cmd_awatch(arg);
