@@ -222,6 +222,7 @@ void vd_type_free(vd_type_desc_t *t)
         free(m->type_ops);
         vd_type_free(m->nested);
     }
+    vd_type_free(t->elem_type);
     free(t->members);
     free(t->name);
     free(t);
@@ -258,6 +259,37 @@ static unsigned long member_offset(Dwarf_Attribute attr)
 static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                          int *encoding, unsigned long *byte_size,
                          vd_type_desc_t **out_type, int depth);
+
+/* 读取数组元素个数：优先 DW_AT_count，否则 upper_bound + 1；多维数组累乘 */
+static unsigned long array_elem_count(Dwarf_Debug dw, Dwarf_Die die)
+{
+    Dwarf_Error err = 0;
+    Dwarf_Die child = 0;
+    unsigned long total = 1;
+    int found = 0;
+    if (dwarf_child(die, &child, &err) != DW_DLV_OK) return 0;
+    for (;;) {
+        Dwarf_Half tag = 0;
+        if (dwarf_tag(child, &tag, &err) == DW_DLV_OK && tag == DW_TAG_subrange_type) {
+            Dwarf_Unsigned v = 0;
+            Dwarf_Attribute a = 0;
+            unsigned long n = 0;
+            if (dwarf_attr(child, DW_AT_count, &a, &err) == DW_DLV_OK &&
+                dwarf_formudata(a, &v, &err) == DW_DLV_OK) {
+                n = (unsigned long)v;
+            } else if (dwarf_attr(child, DW_AT_upper_bound, &a, &err) == DW_DLV_OK &&
+                       dwarf_formudata(a, &v, &err) == DW_DLV_OK) {
+                n = (unsigned long)v + 1;
+            }
+            if (n) { total *= n; found = 1; }
+        }
+        Dwarf_Die next = 0;
+        if (dwarf_siblingof(dw, child, &next, &err) != DW_DLV_OK) break;
+        dwarf_dealloc_die(child);
+        child = next;
+    }
+    return found ? total : 0;
+}
 
 /* 加载结构体/类成员（含继承基类成员，偏移累加） */
 static void load_members(Dwarf_Debug dw, Dwarf_Die die, vd_type_desc_t *td,
@@ -345,16 +377,24 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                 if (dwarf_formudata(a, &v, &err) == DW_DLV_OK) *byte_size = (unsigned long)v;
             }
             if (!*byte_size) *byte_size = 8;
-            /* 记录指向的聚合类型，使 ptr->field / this->field 可求值 */
+            /* 记录指向类型：既支持 ptr->field，也以 elem_size 作为 p[i] 的步长 */
             if (out_type) {
+                vd_type_desc_t *pt = vd_xmalloc(sizeof(*pt));
+                memset(pt, 0, sizeof(*pt));
+                pt->is_pointer = 1;
+                pt->byte_size = *byte_size;
+                pt->elem_encoding = -1;
                 Dwarf_Attribute ta = 0;
                 if (dwarf_attr(die, DW_AT_type, &ta, &err) == DW_DLV_OK) {
                     int e2 = -1;
                     unsigned long b2 = 0;
                     vd_type_desc_t *t2 = NULL;
                     resolve_type(dw, ta, &e2, &b2, &t2, depth + 1);
-                    if (t2) *out_type = t2;
+                    pt->elem_encoding = e2;
+                    pt->elem_size = b2;
+                    pt->elem_type = t2;
                 }
+                *out_type = pt;
             }
             break;
         } else if (tag == DW_TAG_typedef || tag == DW_TAG_const_type ||
@@ -371,6 +411,28 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                 }
             }
             break;
+        } else if (tag == DW_TAG_array_type && out_type && depth < 4) {
+            /* 数组：元素类型 + subrange 元素个数 */
+            vd_type_desc_t *at = vd_xmalloc(sizeof(*at));
+            memset(at, 0, sizeof(*at));
+            at->is_array = 1;
+            at->elem_encoding = -1;
+            Dwarf_Attribute ta = 0;
+            if (dwarf_attr(die, DW_AT_type, &ta, &err) == DW_DLV_OK) {
+                int e2 = -1;
+                unsigned long b2 = 0;
+                vd_type_desc_t *t2 = NULL;
+                resolve_type(dw, ta, &e2, &b2, &t2, depth + 1);
+                at->elem_encoding = e2;
+                at->elem_size = b2;
+                at->elem_type = t2;
+            }
+            at->elem_count = array_elem_count(dw, die);
+            at->byte_size = at->elem_size * at->elem_count;
+            *byte_size = at->byte_size;
+            *out_type = at;
+            *encoding = -1;   /* 标记聚合类型（数组） */
+            break;
         } else if ((tag == DW_TAG_structure_type || tag == DW_TAG_class_type ||
                     tag == DW_TAG_union_type) && out_type && depth < 4) {
             /* 聚合类型：取总大小并加载成员 */
@@ -381,6 +443,8 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
             }
             vd_type_desc_t *td = vd_xmalloc(sizeof(*td));
             memset(td, 0, sizeof(*td));
+            td->byte_size = *byte_size;
+            td->elem_encoding = -1;
             Dwarf_Attribute na = 0;
             if (dwarf_attr(die, DW_AT_name, &na, &err) == DW_DLV_OK) {
                 char *name = NULL;

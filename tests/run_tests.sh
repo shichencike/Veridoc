@@ -138,6 +138,19 @@ else
 fi
 
 echo ""
+echo "[测试 14] 数组摘要、索引访问与元素写入"
+gcc -g -O0 -o build-cmake/array-test tests/fixtures/array_demo.c || exit 1
+OUT=$(printf 'break array_demo.c:9\nrun\ncontinue\nprint nums\nprint nums[1]\nprint pts\nprint pts[1].x\nprint p\nprint p[2]\nset nums[2] = 99\nprint nums[2]\nset pts[0].y = 77\nprint pts[0].y\nquit\n' | timeout 20 ./veridoc build-cmake/array-test 2>&1)
+check "数组摘要" "$OUT" "nums = \[10, 20, 30, 40\]"
+check "数组索引读取" "$OUT" "nums\[1\] = 20"
+check "结构体数组摘要" "$OUT" "pts = \[{x = 1, y = 2}"
+check "数组元素成员读取" "$OUT" "pts\[1\].x = 3"
+check "指针变量显示指向地址" "$OUT" "p = 0x"
+check "指针索引读取" "$OUT" "p\[2\] = 30"
+check "数组元素写入并读回" "$OUT" "nums\[2\] = 99"
+check "结构体数组元素写入并读回" "$OUT" "pts\[0\].y = 77"
+
+echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
 echo "================================"

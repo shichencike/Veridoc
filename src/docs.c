@@ -135,8 +135,9 @@ static const vd_doc_t g_docs[] = {
         "并按变量类型（有符号/无符号/浮点/指针）格式化；"
         "结构体/类变量显示为聚合摘要 {x = 3, y = 7}，可用 obj.field / obj.sub.field 访问成员，"
         "指针用 ptr->field，成员函数用 this->field；"
+        "数组显示为 [10, 20, 30, 40]，可用 arr[i]、obj.arr[i]、arr[i].field 与指针 p[i] 访问元素；"
         "(4) 函数/符号地址。局部变量需可执行文件带 -g 调试信息。",
-        "veridoc> print rax\nveridoc> print n\nveridoc> print p\nveridoc> print line.a.y\nveridoc> print this->value_\nveridoc> print factorial"
+        "veridoc> print rax\nveridoc> print n\nveridoc> print p\nveridoc> print nums[2]\nveridoc> print pts[1].x\nveridoc> print this->value_\nveridoc> print factorial"
     },
     {
         "info locals",
@@ -153,9 +154,9 @@ static const vd_doc_t g_docs[] = {
         "set <变量> = <值>",
         "在当前选中栈帧中按 DWARF location 定位变量并写入被调试进程内存。"
         "值支持十进制、0x 前缀十六进制、负数与浮点数；浮点变量按 IEEE-754 编码。"
-        "等号两侧允许空白。支持 obj.field / obj.sub.field、ptr->field、this->field 形式的成员写入。"
+        "等号两侧允许空白。支持 obj.field / obj.sub.field、ptr->field、this->field、arr[i] 形式的写入。"
         "位于寄存器中的标量变量暂不支持写入。",
-        "veridoc> set n = 10\nveridoc> set result = 0x2a\nveridoc> set x = -3.5\nveridoc> set p.x = 42\nveridoc> set this->value_ = 9"
+        "veridoc> set n = 10\nveridoc> set result = 0x2a\nveridoc> set x = -3.5\nveridoc> set p.x = 42\nveridoc> set nums[2] = 99\nveridoc> set this->value_ = 9"
     },
     {
         "where",

@@ -99,11 +99,39 @@ DWARF 聚合类型（structure/class/union）的成员、继承基类偏移、`D
 都能在纯 C 层解码为类型树；`->` 通过指针类型的 `DW_AT_type` 关联到指向类型即可统一求值，
 无需引入 C++ 运行时。
 
+## 第四轮：数组与指针索引
+
+### 被调试程序
+
+`tests/fixtures/array_demo.c`：定长整型数组 `nums[4]`、结构体数组 `pts[2]` 与指向数组的指针 `p`。
+`gcc -g -O0` 编译，断点设在全部变量初始化完成后的第 9 行。
+
+### 实测结果
+
+| 场景 | 结果 |
+|---|---|
+| `print nums` | `[10, 20, 30, 40]` 数组摘要 |
+| `print nums[1]` | `20` |
+| `print pts` | `[{x = 1, y = 2}, {x = 3, y = 4}]`，结构体数组逐元素展开 |
+| `print pts[1].x` | `3`，索引后再取成员 |
+| `print p` | `0x7ffe…`，显示指针值而非变量自身地址 |
+| `print p[2]` | `30`，按指向类型大小（4 字节）计算步长 |
+| `set nums[2] = 99` / `set pts[0].y = 77` | 写入后读回一致 |
+
+> 实现要点：`DW_TAG_array_type` 的元素类型来自 `DW_AT_type`，元素个数来自 subrange 的
+> `DW_AT_upper_bound + 1`；数组与指针统一用 `elem_size` 作为索引步长。另外 `->` 解引用时必须
+> 从指针类型的 `elem_type` 而非指针类型本身开始查找成员，否则会退化成“找不到成员”。
+
+### 结论
+
+数组访问与结构体展开复用同一套类型树和路径解析器，`arr[i]` 与 `obj.field` 可任意组合
+（如 `pts[1].x`），无需为数组单独实现一套求值逻辑。
+
 ## 已知边界（实测）
 
-- 复合类型已支持 C/C++ 结构体/类/联合体的成员展开（嵌套路径、`ptr->field`、`this->field` 与
-  聚合摘要），但 C++ STL 容器（如 `std::vector`）元素仍需专门解析；DWARF 复杂 location
-  操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
+- 复合类型已支持 C/C++ 结构体/类/联合体与数组的展开（嵌套路径、`ptr->field`、`this->field`、
+  `arr[i]`、`p[i]` 与聚合摘要），但多维数组索引、C++ STL 容器（如 `std::vector`）元素仍需
+  专门解析；DWARF 复杂 location 操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
 - 位于寄存器中的变量不支持 `set`（返回"暂不支持"），需要编译器把变量 spill 到栈。
 - MSVC 的 PDB 调试信息不支持；Windows 走 PE 内嵌 DWARF（MinGW `-g`）。
 - 多线程程序仅跟踪当前线程，未实现线程切换。

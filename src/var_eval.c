@@ -383,25 +383,29 @@ static int frame_context(const vd_debugger_t *dbg, vd_regs_t *regs,
     return *out_func ? 0 : -1;
 }
 
-/* 分离 "obj.field" / "ptr->field" -> base，返回路径；arrow 标记指针解引用 */
+/* 分离 "obj.field" / "ptr->field" / "arr[i]" -> base，返回剩余路径；
+ * arrow 标记开头是指针解引用（->），[ 由路径解析器单独处理。 */
 static const char *split_path(const char *expr, char *base, size_t base_len,
                               int *arrow)
 {
     *arrow = 0;
     const char *dot = strchr(expr, '.');
     const char *ptr = strstr(expr, "->");
+    const char *brk = strchr(expr, '[');
     const char *sep = dot;
-    if (ptr && (!dot || ptr < dot)) { sep = ptr; *arrow = 1; }
+    int skip = 1;               /* '.' 跳过 1 字符 */
+    if (ptr && (!sep || ptr < sep)) { sep = ptr; *arrow = 1; skip = 2; }
+    /* '[' 必须保留给路径解析器，因此 skip=0 */
+    if (brk && (!sep || brk < sep)) { sep = brk; *arrow = 0; skip = 0; }
     size_t n = sep ? (size_t)(sep - expr) : strlen(expr);
     if (n >= base_len) n = base_len - 1;
     memcpy(base, expr, n);
     base[n] = '\0';
-    return sep ? sep + (*arrow ? 2 : 1) : NULL;
+    return sep ? sep + skip : NULL;
 }
 
-/* 从给定的聚合类型出发，沿成员路径解析出累计偏移与最终成员类型。
- * 供“寄存器中的指针”（如 this->field）复用；type 是使用点之前的初始类型，
- * nested 同时作为输入/输出：返回路径末端的类型（可能是嵌套聚合）。 */
+/* 从给定类型出发解析一段路径，支持 .field、->field 与 [index]（数组或指针索引）。
+ * 开头的解引用已在调用方完成；type 是初始类型，nested 返回路径末端的类型。 */
 static int resolve_member_path_by_type(vd_type_desc_t *type, const char *path,
                                        unsigned long *offset, int *encoding,
                                        unsigned long *byte_size,
@@ -413,23 +417,49 @@ static int resolve_member_path_by_type(vd_type_desc_t *type, const char *path,
     vd_type_desc_t *cur = type;
 
     while (path && *path) {
-        const char *dot = strchr(path, '.');
-        size_t n = dot ? (size_t)(dot - path) : strlen(path);
-        if (!cur) return -1;
-        vd_member_desc_t *found = NULL;
-        for (int i = 0; i < cur->member_count; ++i) {
-            vd_member_desc_t *m = &cur->members[i];
-            if (m->name && strlen(m->name) == n && strncmp(m->name, path, n) == 0) {
-                found = m;
-                break;
+        /* 分隔符：点或箭头（箭头基址已由调用方解引用，这里跳过即可） */
+        if (*path == '.') { ++path; continue; }
+        if (*path == '-' && path[1] == '>') { path += 2; continue; }
+
+        if (*path == '[') {
+            const char *close = strchr(path, ']');
+            if (!close) return -1;
+            char ibuf[32];
+            size_t ilen = (size_t)(close - path - 1);
+            if (ilen == 0 || ilen >= sizeof(ibuf)) return -1;
+            memcpy(ibuf, path + 1, ilen);
+            ibuf[ilen] = '\0';
+            char *ep = NULL;
+            unsigned long idx = strtoul(ibuf, &ep, 10);
+            if (ep == ibuf || *ep != '\0') return -1;
+            if (!cur || !cur->elem_size) return -1;
+            if (cur->elem_count && idx >= cur->elem_count) return -1;
+            *offset += idx * cur->elem_size;
+            *encoding = cur->elem_encoding;
+            *byte_size = cur->elem_size;
+            cur = cur->elem_type;
+            path = close + 1;
+        } else {
+            const char *end = path;
+            while (*end && *end != '.' && *end != '[' &&
+                   !(*end == '-' && end[1] == '>')) ++end;
+            size_t n = (size_t)(end - path);
+            if (!cur || n == 0) return -1;
+            vd_member_desc_t *found = NULL;
+            for (int i = 0; i < cur->member_count; ++i) {
+                vd_member_desc_t *m = &cur->members[i];
+                if (m->name && strlen(m->name) == n && strncmp(m->name, path, n) == 0) {
+                    found = m;
+                    break;
+                }
             }
+            if (!found) return -1;
+            *offset += found->offset;
+            *encoding = found->encoding;
+            *byte_size = found->byte_size;
+            cur = found->nested;
+            path = end;
         }
-        if (!found) return -1;
-        *offset += found->offset;
-        *encoding = found->encoding;
-        *byte_size = found->byte_size;
-        cur = found->nested;
-        path = dot ? dot + 1 : NULL;
     }
     *nested = cur;
     return 0;
@@ -457,6 +487,39 @@ static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
 
     char buf[512];
     size_t used = 0;
+
+    if (td->is_array) {
+        buf[used++] = '[';
+        unsigned long n = td->elem_count;
+        if (n > 16) n = 16;   /* 摘要最多显示 16 个元素 */
+        for (unsigned long i = 0; i < n && used + 64 < sizeof(buf); ++i) {
+            if (used > 1) { buf[used++] = ','; buf[used++] = ' '; }
+            size_t room = sizeof(buf) - used;
+            unsigned long long a = base + i * td->elem_size;
+            if (td->elem_type) {
+                char *sub = format_aggregate(dbg, a, td->elem_type, depth + 1);
+                snprintf(buf + used, room, "%s", sub);
+                free(sub);
+            } else {
+                int sgn = (td->elem_encoding == VD_ATE_signed ||
+                           td->elem_encoding == VD_ATE_signed_char ||
+                           td->elem_encoding == VD_ATE_float);
+                unsigned long long raw = read_int(dbg, a, td->elem_size, sgn);
+                char *val = format_value(td->elem_encoding, td->elem_size, raw);
+                snprintf(buf + used, room, "%s", val);
+                free(val);
+            }
+            used += strlen(buf + used);
+        }
+        if (td->elem_count > 16 && used + 24 < sizeof(buf)) {
+            snprintf(buf + used, sizeof(buf) - used, ", ... (%lu)", td->elem_count);
+            used += strlen(buf + used);
+        }
+        if (used + 1 < sizeof(buf)) buf[used++] = ']';
+        buf[used] = '\0';
+        return vd_xstrdup(buf);
+    }
+
     buf[used++] = '{';
     for (int i = 0; i < td->member_count && used + 64 < sizeof(buf); ++i) {
         const vd_member_desc_t *m = &td->members[i];
@@ -509,13 +572,24 @@ static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
         if (!path || !*path || !v->type) return NULL;
         obj_addr = res.is_value ? res.value
                                 : read_int(dbg, res.value, sizeof(void *), 0);
-        if (resolve_member_path_by_type(v->type, path, &offset, &encoding,
+        /* 指针类型的 elem_type 才是 -> 之后的聚合类型 */
+        vd_type_desc_t *base_type = v->type;
+        if (base_type->is_pointer && base_type->elem_type)
+            base_type = base_type->elem_type;
+        if (resolve_member_path_by_type(base_type, path, &offset, &encoding,
                                         &byte_size, &nested) != 0)
             return NULL;
     } else {
         if (res.is_value)
             return format_value(v->encoding, v->byte_size, res.value);
+        /* 纯指针变量：显示指针值，而不是变量自身的存储地址 */
+        if (!path && v->encoding == VD_ATE_address)
+            return format_value(v->encoding, v->byte_size,
+                                read_int(dbg, res.value, v->byte_size, 0));
         obj_addr = res.value;
+        /* 指针变量的 [index]：先取指针值作为基址，再按指向类型步长偏移 */
+        if (path && path[0] == '[' && v->type && v->type->is_pointer)
+            obj_addr = read_int(dbg, obj_addr, v->byte_size, 0);
         if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
             return NULL;
     }
@@ -671,11 +745,19 @@ vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *va
         if (!path || !v->type) return VD_ERR_NOTSUP;
         if (!res.is_value)
             obj_addr = read_int(dbg, res.value, sizeof(void *), 0);
-        if (resolve_member_path_by_type(v->type, path, &offset, &encoding,
+        /* 指针类型的 elem_type 才是 -> 之后的聚合类型 */
+        vd_type_desc_t *base_type = v->type;
+        if (base_type->is_pointer && base_type->elem_type)
+            base_type = base_type->elem_type;
+        if (resolve_member_path_by_type(base_type, path, &offset, &encoding,
                                         &byte_size, &nested) != 0)
             return VD_ERR_NOTFOUND;
     } else {
         if (res.is_value) return VD_ERR_NOTSUP;   /* 寄存器中的标量暂不支持写入 */
+        obj_addr = res.value;
+        /* 指针变量的 [index]：先取指针值作为基址 */
+        if (path && path[0] == '[' && v->type && v->type->is_pointer)
+            obj_addr = read_int(dbg, obj_addr, v->byte_size, 0);
         if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
             return VD_ERR_NOTFOUND;
     }

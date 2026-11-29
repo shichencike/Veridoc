@@ -115,11 +115,20 @@ typedef struct {
     struct vd_type_desc *nested;   /* 嵌套类型（结构体/类），否则 NULL */
 } vd_member_desc_t;
 
-/* 聚合类型描述（结构体/类） */
+/* 类型描述：结构体/类/联合体、数组、指针共用。
+ * 数组与指针用 elem_size/elem_encoding/elem_type 描述其“元素”，
+ * 使 arr[i] 与 p[i] 能走同一套索引逻辑。 */
 typedef struct vd_type_desc {
     char *name;
-    vd_member_desc_t *members;
+    unsigned long byte_size;        /* 类型自身字节大小 */
+    vd_member_desc_t *members;      /* 结构体/类成员 */
     int member_count;
+    int is_array;                   /* 1 = 数组 */
+    int is_pointer;                 /* 1 = 指针/引用 */
+    unsigned long elem_size;        /* 元素（或指针指向类型）的字节大小 */
+    unsigned long elem_count;       /* 数组元素个数；0 = 未知 */
+    int elem_encoding;              /* 元素编码；-1 = 聚合 */
+    struct vd_type_desc *elem_type; /* 元素/指向的聚合类型，基础类型时为 NULL */
 } vd_type_desc_t;
 
 /* 变量描述 */
