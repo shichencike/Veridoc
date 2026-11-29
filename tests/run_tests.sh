@@ -197,6 +197,25 @@ else
     echo "  跳过（未安装 g++）"
 fi
 
+echo "[测试 19] 条件断点（比较/逻辑/取模与永假跳过）"
+gcc -g -O0 -o build-cmake/cond-test tests/fixtures/cond_demo.c || exit 1
+OUT=$(printf 'break cond_demo.c:8 if i == 3\nrun\ncontinue\nprint i\nprint total\ninfo break\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "条件断点设置" "$OUT" "条件断点已设置"
+check "条件为真时停下" "$OUT" "已停止"
+check "命中时局部变量 i" "$OUT" "i = 3"
+check "命中时局部变量 total" "$OUT" "total = 3"
+check "断点列表显示条件" "$OUT" "i == 3"
+
+OUT=$(printf 'break cond_demo.c:8 if i >= 2 && i %% 2 == 0\nrun\ncontinue\nprint i\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "复合逻辑与取模条件" "$OUT" "i = 2"
+
+OUT=$(printf 'break cond_demo.c:8 if i == 99\nrun\ncontinue\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "永假条件跳过全部命中" "$OUT" "程序已退出"
+check "被调试程序正常输出" "$OUT" "15"
+
+OUT=$(printf 'break sum_upto if n == 5\nrun\ncontinue\nprint n\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "函数入口条件断点" "$OUT" "n = 5"
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

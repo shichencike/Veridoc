@@ -214,6 +214,34 @@ static unsigned long long get_reg_hex(const CONTEXT *ctx, const char *name)
     return 0;
 }
 
+/* 消费条件断点跳过时产生的单步异常；0 = 成功，非 0 = 进程已退出/出错 */
+static int vd_win_consume_single_step(vd_debugger_t *dbg)
+{
+    DEBUG_EVENT *ev = (DEBUG_EVENT *)dbg->debug_event;
+    for (;;) {
+        memset(ev, 0, sizeof(DEBUG_EVENT));
+        if (!WaitForDebugEvent(ev, INFINITE)) return -1;
+
+        if (ev->dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+            DWORD code = ev->u.Exception.ExceptionRecord.ExceptionCode;
+            if (code == EXCEPTION_SINGLE_STEP) {
+                set_single_step(dbg, 0);
+                ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+                return 0;
+            }
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+            continue;
+        }
+        if (ev->dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+            dbg->running = 0;
+            dbg->stop_signal = 0;
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+            return -1;
+        }
+        ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+    }
+}
+
 /* 等待一个调试事件并处理断点命中；返回停止原因码 */
 int vd_wait(vd_debugger_t *dbg)
 {
@@ -249,6 +277,23 @@ int vd_wait(vd_debugger_t *dbg)
                         dbg->h_thread = hThread;
                         dbg->stop_addr = bp_addr;
                         dbg->stop_signal = 5; /* SIGTRAP 等价 */
+
+                        if (bp->condition && *bp->condition) {
+                            vd_frame_reset(dbg);
+                            int truth = 0;
+                            if (vd_eval_condition(dbg, bp->condition, &truth) == 0 &&
+                                !truth) {
+                                /* 条件不成立：单步越过，重插断点后继续等待 */
+                                set_single_step(dbg, 1);
+                                ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId,
+                                                   DBG_CONTINUE);
+                                if (vd_win_consume_single_step(dbg) != 0)
+                                    return dbg->stop_signal;
+                                vd_bp_insert_byte(dbg, bp);
+                                continue;
+                            }
+                            vd_frame_reset(dbg);
+                        }
                         ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
                         return dbg->stop_signal;
                     }

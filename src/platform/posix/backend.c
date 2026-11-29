@@ -166,33 +166,69 @@ int vd_wait(vd_debugger_t *dbg)
 {
     if (!dbg || dbg->pid <= 0) return VD_ERR_STATE;
 
-    int status;
-    pid_t ret;
-    do { ret = waitpid((pid_t)dbg->pid, &status, 0); } while (ret < 0 && errno == EINTR);
-    if (ret < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
+    for (;;) {
+        int status;
+        pid_t ret;
+        do { ret = waitpid((pid_t)dbg->pid, &status, 0); } while (ret < 0 && errno == EINTR);
+        if (ret < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
 
-    if (WIFEXITED(status) || WIFSIGNALED(status)) {
-        dbg->running = 0;
-        dbg->stop_signal = 0;
-        return 0;
-    }
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            dbg->running = 0;
+            dbg->stop_signal = 0;
+            return 0;
+        }
+        if (!WIFSTOPPED(status)) return VD_ERR_STATE;
 
-    if (WIFSTOPPED(status)) {
         dbg->stop_signal = WSTOPSIG(status);
         vd_regs_t regs;
         if (vd_get_regs(dbg, &regs) == VD_OK) dbg->stop_addr = regs.rip;
 
         vd_breakpoint_t *bp = vd_bp_common_find_by_addr(dbg, dbg->stop_addr - 1);
-        if (bp && dbg->stop_signal == SIGTRAP) {
-            bp->hit_count++;
-            vd_bp_restore_byte(dbg, bp);
-            regs.rip = bp->addr;
-            ptrace(PTRACE_SETREGS, (pid_t)dbg->pid, NULL, &regs);
-            dbg->stop_addr = bp->addr;
+        if (!bp || dbg->stop_signal != SIGTRAP) return dbg->stop_signal;
+
+        bp->hit_count++;
+        vd_bp_restore_byte(dbg, bp);
+        regs.rip = bp->addr;
+        ptrace(PTRACE_SETREGS, (pid_t)dbg->pid, NULL, &regs);
+        dbg->stop_addr = bp->addr;
+
+        if (bp->condition && *bp->condition) {
+            /* 用命中处的实时寄存器求值：清掉可能残留的选帧上下文 */
+            vd_frame_reset(dbg);
+            int truth = 0;
+            if (vd_eval_condition(dbg, bp->condition, &truth) == 0 && !truth) {
+                /* 条件不成立：单步越过当前指令，重新布断点后继续运行 */
+                if (ptrace(PTRACE_SINGLESTEP, (pid_t)dbg->pid, NULL, NULL) < 0) {
+                    dbg->running = 0;
+                    return VD_ERR_SYSCALL;
+                }
+                for (;;) {
+                    int st2;
+                    pid_t r2;
+                    do { r2 = waitpid((pid_t)dbg->pid, &st2, 0); }
+                    while (r2 < 0 && errno == EINTR);
+                    if (r2 < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
+                    if (WIFEXITED(st2) || WIFSIGNALED(st2)) {
+                        dbg->running = 0; dbg->stop_signal = 0; return 0;
+                    }
+                    if (!WIFSTOPPED(st2)) return VD_ERR_STATE;
+                    if (WSTOPSIG(st2) == SIGTRAP) break;  /* 单步完成 */
+                    /* 单步期间收到其它信号：原样转发后继续等待 */
+                    ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL,
+                           (void *)(long)WSTOPSIG(st2));
+                }
+                vd_bp_insert_byte(dbg, bp);
+                if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0) {
+                    dbg->running = 0;
+                    return VD_ERR_SYSCALL;
+                }
+                continue;
+            }
+            /* 条件无法求值（变量不可见/语法错误）：按命中处理，避免跑飞 */
+            vd_frame_reset(dbg);
         }
         return dbg->stop_signal;
     }
-    return VD_ERR_STATE;
 }
 
 static vd_status_t vd_step_internal(vd_debugger_t *dbg)

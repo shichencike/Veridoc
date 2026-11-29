@@ -39,6 +39,7 @@ typedef struct vd_breakpoint {
     unsigned long rel_addr;  /* 相对地址（符号/DWARF 的原始值，PIE 需加基址） */
     unsigned long orig_byte; /* 被替换的原始字节（低 8 位有效） */
     char *location;          /* 用户给出的位置描述（函数/地址/文件:行） */
+    char *condition;         /* 条件表达式，NULL = 无条件断点 */
     int enabled;             /* 1 = 启用 */
     int activated;           /* 1 = 已写入进程内存（内部使用） */
     int hit_count;           /* 命中次数 */
@@ -118,6 +119,10 @@ pid_t vd_pid(const vd_debugger_t *dbg);
 
 /** 在位置（函数名 / 十六进制地址 / 文件:行）设置断点。 */
 vd_status_t vd_break(vd_debugger_t *dbg, const char *location);
+
+/** 设置条件断点：仅当 condition 在当前帧求值为真时才停下。 */
+vd_status_t vd_break_cond(vd_debugger_t *dbg, const char *location,
+                          const char *condition);
 
 /** 按编号删除断点（编号从 1 开始）。 */
 vd_status_t vd_delete_breakpoint(vd_debugger_t *dbg, int number);

@@ -29,11 +29,14 @@ static const vd_doc_t g_docs[] = {
     {
         "break",
         "设置断点",
-        "break <函数名|0x地址|文件:行号>",
+        "break <函数名|0x地址|文件:行号> [if <条件表达式>]",
         "在指定位置插入 INT3（0xCC）软件断点。支持三种定位方式："
         "函数名（需符号表）、十六进制地址、文件:行号（需 DWARF）。"
-        "断点命中时自动恢复原指令字节并将指令指针回退。",
-        "veridoc> break factorial\nveridoc> break demo.c:8"
+        "断点命中时自动恢复原指令字节并将指令指针回退。"
+        "带 if 时为条件断点：仅当条件在命中处求值为真才停下，"
+        "否则单步越过并继续运行；条件支持 +-*/%、== != < > <= >=、&& || !、"
+        "括号、整/浮点字面量以及当前帧变量（含 . / -> / [i] 路径）。",
+        "veridoc> break factorial\nveridoc> break demo.c:8 if n > 3 && n % 2 == 0"
     },
     {
         "info break",

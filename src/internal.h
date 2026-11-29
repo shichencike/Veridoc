@@ -278,6 +278,8 @@ unsigned long long vd_get_load_base(pid_t pid, const char *path);
 
 /* ---- DWARF 变量求值（公共层 var_eval.c）---- */
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out);
+/* 条件表达式求值（条件断点用）：成功返回 0，result 为 0/1 */
+int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result);
 vd_status_t vd_info_locals(const vd_debugger_t *dbg, char ***names,
                            char ***values, int *count);
 void vd_locals_free(char **names, char **values, int count);

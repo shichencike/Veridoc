@@ -15,7 +15,10 @@ void vd_bp_common_init(vd_debugger_t *dbg)
 
 void vd_bp_common_free(vd_debugger_t *dbg)
 {
-    for (int i = 0; i < dbg->bp_count; ++i) free(dbg->bps[i].location);
+    for (int i = 0; i < dbg->bp_count; ++i) {
+        free(dbg->bps[i].location);
+        free(dbg->bps[i].condition);
+    }
     free(dbg->bps);
     dbg->bps = NULL;
     dbg->bp_count = dbg->bp_cap = 0;
@@ -72,6 +75,7 @@ int vd_bp_common_remove(vd_debugger_t *dbg, int number)
     }
 
     free(bp->location);
+    free(bp->condition);
     memmove(&dbg->bps[number - 1], &dbg->bps[number],
             sizeof(vd_breakpoint_t) * (dbg->bp_count - number));
     --dbg->bp_count;

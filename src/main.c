@@ -6,6 +6,7 @@
 #include "veridoc.h"
 #include "docs.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -74,9 +75,47 @@ static void cmd_run(const char *arg)
         print_error("启动失败（是否已 load？）");
 }
 
+/* 在参数中寻找独立的 "if" 关键字，拆分出「位置」与「条件」两部分 */
+static const char *find_if_sep(const char *arg)
+{
+    for (const char *p = arg; *p; ++p) {
+        if ((p == arg || isspace((unsigned char)p[-1])) &&
+            p[0] == 'i' && p[1] == 'f' &&
+            (p[2] == '\0' || isspace((unsigned char)p[2]) || p[2] == '('))
+            return p;
+    }
+    return NULL;
+}
+
 static void cmd_break(const char *arg)
 {
-    if (!arg || !*arg) { printf("用法: break <函数名|0x地址|文件:行号>\n"); return; }
+    if (!arg || !*arg) {
+        printf("用法: break <函数名|0x地址|文件:行号> [if <条件表达式>]\n");
+        return;
+    }
+
+    const char *sep = find_if_sep(arg);
+    if (sep) {
+        char loc[512], cond[512];
+        size_t n = (size_t)(sep - arg);
+        if (n == 0 || n >= sizeof(loc)) { print_error("断点位置无效"); return; }
+        memcpy(loc, arg, n);
+        loc[n] = '\0';
+        while (n > 0 && isspace((unsigned char)loc[n - 1])) loc[--n] = '\0';
+
+        const char *cp = sep + 2;
+        while (*cp && isspace((unsigned char)*cp)) ++cp;
+        if (!*cp) { print_error("条件表达式不能为空"); return; }
+        if (strlen(cp) >= sizeof(cond)) { print_error("条件表达式过长"); return; }
+        strcpy(cond, cp);
+
+        if (vd_break_cond(g_dbg, loc, cond) == VD_OK)
+            printf(COLOR_GREEN "✓ " COLOR_RESET "条件断点已设置: %s if %s\n", loc, cond);
+        else
+            print_error("无法设置条件断点（位置无效或该地址已有断点）");
+        return;
+    }
+
     if (vd_break(g_dbg, arg) == VD_OK)
         printf(COLOR_GREEN "✓ " COLOR_RESET "断点已设置: %s\n", arg);
     else
@@ -88,15 +127,17 @@ static void cmd_info_break(void)
     int count = 0;
     const vd_breakpoint_t *bps = vd_breakpoints(g_dbg, &count);
     if (!bps || count == 0) { printf("当前没有断点。\n"); return; }
-    printf("%-4s %-18s %-24s %-8s %s\n",
-           "编号", "地址", "位置", "命中", "状态");
-    printf("%-4s %-18s %-24s %-8s %s\n",
-           "----", "------------------", "------------------------", "--------", "------");
+    printf("%-4s %-18s %-24s %-8s %-28s %s\n",
+           "编号", "地址", "位置", "命中", "条件", "状态");
+    printf("%-4s %-18s %-24s %-8s %-28s %s\n",
+           "----", "------------------", "------------------------", "--------",
+           "----------------------------", "------");
     for (int i = 0; i < count; ++i) {
-        printf("%-4d 0x%-16llx %-24s %-8d %s\n",
+        printf("%-4d 0x%-16llx %-24s %-8d %-28s %s\n",
                i + 1, bps[i].addr,
                bps[i].location ? bps[i].location : "-",
                bps[i].hit_count,
+               bps[i].condition ? bps[i].condition : "-",
                bps[i].enabled ? "启用" : "禁用");
     }
 }

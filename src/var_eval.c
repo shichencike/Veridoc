@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <ctype.h>
 
 #define VD_STACK_MAX 64
 
@@ -863,6 +864,207 @@ vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
 
     *out = eval_var_string(dbg, &regs, f, rel_pc, name);
     return *out ? VD_OK : VD_ERR_NOTFOUND;
+}
+
+/* ------------------------------------------------------------------ */
+/* 条件表达式求值（用于条件断点）                                     */
+/*                                                                    */
+/* 一个小型递归下降解析器，支持：                                     */
+/*   算术  + - * / %                                                   */
+/*   比较  == != < > <= >=                                             */
+/*   逻辑  && || !                                                     */
+/*   括号  (...)                                                       */
+/*   操作数：整/浮点字面量、当前帧变量（含 . / -> / [i] 路径）         */
+/* 所有数值用 double 承载（整数在 2^53 内精确），结果非 0 视为真。     */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    vd_debugger_t *dbg;
+    vd_regs_t *regs;
+    vd_func_desc_t *func;
+    unsigned long rel_pc;
+    const char *p;
+    int error;
+} cond_ctx_t;
+
+static double cond_or(cond_ctx_t *c);
+
+static void cond_space(cond_ctx_t *c)
+{
+    while (*c->p && isspace((unsigned char)*c->p)) ++c->p;
+}
+
+/* primary: 括号 / 数字字面量 / 变量（含成员路径、索引） */
+static double cond_primary(cond_ctx_t *c)
+{
+    cond_space(c);
+
+    if (*c->p == '(') {
+        ++c->p;
+        double v = cond_or(c);
+        cond_space(c);
+        if (*c->p != ')') { c->error = 1; return 0.0; }
+        ++c->p;
+        return v;
+    }
+
+    if (isdigit((unsigned char)*c->p) ||
+        (*c->p == '.' && isdigit((unsigned char)c->p[1]))) {
+        char *end = NULL;
+        double d = strtod(c->p, &end);
+        if (end == c->p) { c->error = 1; return 0.0; }
+        c->p = end;
+        return d;
+    }
+
+    /* 变量名：一直读到运算符边界；"->" 属于成员路径，不能当成减号 */
+    const char *start = c->p;
+    while (*c->p) {
+        char ch = *c->p;
+        if (ch == '-' && c->p[1] == '>') { c->p += 2; continue; }
+        if (isspace((unsigned char)ch) || strchr("+-*/%<>=&|!(),", ch)) break;
+        ++c->p;
+    }
+    if (c->p == start) { c->error = 1; return 0.0; }
+
+    size_t len = (size_t)(c->p - start);
+    char *name = vd_xmalloc(len + 1);
+    memcpy(name, start, len);
+    name[len] = '\0';
+    char *text = eval_var_string(c->dbg, c->regs, c->func, c->rel_pc, name);
+    free(name);
+    if (!text) { c->error = 1; return 0.0; }
+    char *end = NULL;
+    double d = strtod(text, &end);
+    free(text);
+    if (end == text) { c->error = 1; return 0.0; }
+    return d;
+}
+
+/* unary: ! / - / + */
+static double cond_unary(cond_ctx_t *c)
+{
+    cond_space(c);
+    if (*c->p == '!' && strncmp(c->p, "!=", 2) != 0) {
+        ++c->p;
+        return cond_unary(c) == 0.0 ? 1.0 : 0.0;
+    }
+    if (*c->p == '-') { ++c->p; return -cond_unary(c); }
+    if (*c->p == '+') { ++c->p; return cond_unary(c); }
+    return cond_primary(c);
+}
+
+static double cond_mul(cond_ctx_t *c)
+{
+    double a = cond_unary(c);
+    for (;;) {
+        cond_space(c);
+        char op = *c->p;
+        if (op != '*' && op != '/' && op != '%') break;
+        ++c->p;
+        double b = cond_unary(c);
+        if (op == '*') {
+            a *= b;
+        } else if (b == 0.0) {
+            c->error = 1;
+            return 0.0;
+        } else if (op == '/') {
+            a /= b;
+        } else {
+            a = (double)((long long)a % (long long)b);
+        }
+    }
+    return a;
+}
+
+static double cond_add(cond_ctx_t *c)
+{
+    double a = cond_mul(c);
+    for (;;) {
+        cond_space(c);
+        char op = *c->p;
+        if (op != '+' && op != '-') break;
+        ++c->p;
+        double b = cond_mul(c);
+        if (op == '+') a += b; else a -= b;
+    }
+    return a;
+}
+
+static double cond_cmp(cond_ctx_t *c)
+{
+    double a = cond_add(c);
+    cond_space(c);
+    int op = 0;
+    if (strncmp(c->p, "==", 2) == 0) { op = 1; c->p += 2; }
+    else if (strncmp(c->p, "!=", 2) == 0) { op = 2; c->p += 2; }
+    else if (strncmp(c->p, "<=", 2) == 0) { op = 3; c->p += 2; }
+    else if (strncmp(c->p, ">=", 2) == 0) { op = 4; c->p += 2; }
+    else if (*c->p == '<') { op = 5; ++c->p; }
+    else if (*c->p == '>') { op = 6; ++c->p; }
+    if (!op) return a;
+
+    double b = cond_add(c);
+    switch (op) {
+    case 1: return a == b ? 1.0 : 0.0;
+    case 2: return a != b ? 1.0 : 0.0;
+    case 3: return a <= b ? 1.0 : 0.0;
+    case 4: return a >= b ? 1.0 : 0.0;
+    case 5: return a <  b ? 1.0 : 0.0;
+    default: return a >  b ? 1.0 : 0.0;
+    }
+}
+
+static double cond_and(cond_ctx_t *c)
+{
+    double a = cond_cmp(c);
+    for (;;) {
+        cond_space(c);
+        if (strncmp(c->p, "&&", 2) != 0) break;
+        c->p += 2;
+        double b = cond_cmp(c);
+        a = (a != 0.0 && b != 0.0) ? 1.0 : 0.0;
+    }
+    return a;
+}
+
+static double cond_or(cond_ctx_t *c)
+{
+    double a = cond_and(c);
+    for (;;) {
+        cond_space(c);
+        if (strncmp(c->p, "||", 2) != 0) break;
+        c->p += 2;
+        double b = cond_and(c);
+        a = (a != 0.0 || b != 0.0) ? 1.0 : 0.0;
+    }
+    return a;
+}
+
+/* 在当前帧上下文求值 C 风格条件表达式；成功返回 0，*result 为 0/1 */
+int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result)
+{
+    if (!dbg || !expr || !result) return -1;
+    *result = 0;
+    if (dbg->pid <= 0 || !dbg->funcs) return -1;
+
+    vd_regs_t regs;
+    unsigned long rel_pc = 0;
+    vd_func_desc_t *f = NULL;
+    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return -1;
+
+    cond_ctx_t c;
+    memset(&c, 0, sizeof(c));
+    c.dbg = dbg;
+    c.regs = &regs;
+    c.func = f;
+    c.rel_pc = rel_pc;
+    c.p = expr;
+
+    double v = cond_or(&c);
+    cond_space(&c);
+    if (c.error || *c.p != '\0') return -1;
+    *result = (v != 0.0) ? 1 : 0;
+    return 0;
 }
 
 /* 列出当前帧全部局部变量（按名字去重，只取当前作用域内可见的） */

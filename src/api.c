@@ -66,6 +66,19 @@ vd_status_t vd_break(vd_debugger_t *dbg, const char *location)
     return VD_OK;
 }
 
+vd_status_t vd_break_cond(vd_debugger_t *dbg, const char *location,
+                          const char *condition)
+{
+    if (!dbg || !location || !condition || !*condition) return VD_ERR_INVAL;
+    int before = dbg->bp_count;
+    if (vd_break(dbg, location) != VD_OK) return VD_ERR_NOTFOUND;
+    /* 同地址已有断点时 vd_break 直接复用，不新增条目 */
+    if (dbg->bp_count <= before) return VD_ERR_STATE;
+    vd_breakpoint_t *bp = &dbg->bps[dbg->bp_count - 1];
+    bp->condition = vd_xstrdup(condition);
+    return VD_OK;
+}
+
 vd_status_t vd_delete_breakpoint(vd_debugger_t *dbg, int number)
 {
     if (!dbg) return VD_ERR_INVAL;

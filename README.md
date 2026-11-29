@@ -22,6 +22,7 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **跨平台**：平台抽象层 + 两套原生后端（POSIX ptrace / Windows Debug API），CMake 统一构建
 - **完全原生**：不 fork/exec gdb，不解析任何外部调试器输出
 - **软件断点**：INT3（0xCC）机制，支持函数名 / 十六进制地址 / 文件:行号三种定位
+- **条件断点**：`break <位置> if <条件表达式>`，仅当条件在当前帧求值为真才停下；支持算术（`+ - * / %`）、比较（`== != < > <= >=`）、逻辑（`&& || !`）、括号，以及局部变量与 `.` / `->` / `[i]` 路径
 - **PIE / ASLR 支持**：自动计算加载基址（POSIX 读 `/proc/<pid>/maps`，Windows 读 PE 映像基址）
 - **源码级定位**：POSIX 端通过 libdwarf 解析 DWARF 行号表；Windows 端可选解析 PE 内嵌 DWARF（Termux 无 libdwarf 时自动降级）
 - **局部变量求值**：`print <变量>` 通过 DWARF location 表达式精确定位栈上/寄存器中的局部变量与参数，结合 CFI 解释器计算 CFA，按类型（有符号/无符号/浮点/指针）格式化
@@ -108,6 +109,7 @@ gcc -g -O0 -o examples/demo examples/demo.c
 
 ```
 veridoc> break factorial       # 在 factorial 函数设断点
+veridoc> break demo.c:8 if n > 3 && n % 2 == 0   # 条件断点
 veridoc> run                   # 启动程序，停在入口
 veridoc> continue              # 运行到断点
 veridoc> where                 # 查看当前位置（函数 + 源码行号）
@@ -132,7 +134,7 @@ veridoc> set p.x = 42          # 修改成员（也支持 ptr->field / this->fie
 veridoc> set nums[2] = 99      # 修改数组元素
 veridoc> set v[1] = 99         # 修改 vector 元素
 veridoc> set s[0] = 72         # 修改字符串字符
-veridoc> info break            # 查看断点列表
+veridoc> info break            # 查看断点列表（含条件表达式）
 veridoc> delete 1              # 删除 1 号断点
 veridoc> help break            # 查看 break 命令的精确文档
 veridoc> quit                  # 退出
@@ -144,7 +146,7 @@ veridoc> quit                  # 退出
 |---|---|---|
 | `load` | | 加载可执行文件并解析符号与调试信息 |
 | `run` | | 启动被调试程序 |
-| `break` | `b` | 设置断点 |
+| `break` | `b` | 设置断点（支持 `if <条件>`） |
 | `info break` | | 列出断点 |
 | `info locals` | | 列出当前帧局部变量 |
 | `set` | | 修改当前帧局部变量 |
@@ -167,17 +169,17 @@ veridoc> quit                  # 退出
 ## 测试与 CI
 
 ```bash
-./tests/run_tests.sh              # Linux 端到端测试（73 项）
+./tests/run_tests.sh              # Linux 端到端测试（82 项）
 ./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历（共 73 项）。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历、条件断点（比较/逻辑/取模/永假跳过）（共 82 项）。
 
 GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
 
 | Job | 内容 |
 | --- | --- |
-| `linux-full` | 完整依赖构建 + 73 项端到端测试 |
+| `linux-full` | 完整依赖构建 + 82 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
 | `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
@@ -247,6 +249,7 @@ tests/
 | 能力 | Linux | Termux | Windows |
 |---|---|---|---|
 | 断点 / 单步 / 继续 | ✓ | ✓ | ✓ |
+| 条件断点（`if <表达式>`） | ✓ | ✓ | ✓ |
 | 寄存器 / 内存 / 反汇编 | ✓ | ✓ | ✓ |
 | 符号名解析 | ✓ (ELF) | ✓ (ELF) | ✓ (PE) |
 | 源码行号 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
