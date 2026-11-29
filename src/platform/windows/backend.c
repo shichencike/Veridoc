@@ -57,6 +57,7 @@ vd_debugger_t *vd_create(void)
     memset(dbg->debug_event, 0, sizeof(DEBUG_EVENT));
     vd_bp_common_init(dbg);
     vd_watch_common_init(dbg);
+    vd_catch_common_init(dbg);
     return dbg;
 }
 
@@ -67,6 +68,7 @@ void vd_destroy(vd_debugger_t *dbg)
     for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
     free(dbg->args);
     vd_watch_clear_all(dbg);
+    vd_catch_common_free(dbg);
     vd_bp_common_free(dbg);
     vd_sym_free(dbg);
     vd_lines_free(dbg);
@@ -290,6 +292,24 @@ static unsigned long long get_reg_hex(const CONTEXT *ctx, const char *name)
     return 0;
 }
 
+/* 把 Win32 异常码映射为统一的信号编号，便于与 POSIX 侧 catch 语义一致。
+   返回 0 表示该异常不映射为可捕获信号。 */
+static int vd_win_exception_signal(DWORD code)
+{
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION:          return 11; /* SIGSEGV */
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:        return 8;  /* SIGFPE  */
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO:        return 8;
+    case EXCEPTION_INT_OVERFLOW:              return 8;
+    case EXCEPTION_ILLEGAL_INSTRUCTION:       return 4;  /* SIGILL  */
+    case EXCEPTION_PRIV_INSTRUCTION:          return 4;
+    case EXCEPTION_BREAKPOINT:                return 5;  /* SIGTRAP */
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:     return 11;
+    case EXCEPTION_STACK_OVERFLOW:            return 11;
+    default:                                  return 0;
+    }
+}
+
 /* 消费条件断点跳过时产生的单步异常；0 = 成功，非 0 = 进程已退出/出错 */
 static int vd_win_consume_single_step(vd_debugger_t *dbg)
 {
@@ -323,6 +343,7 @@ int vd_wait(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->running) return VD_ERR_STATE;
 
+    dbg->catch_hit_signal = 0;
     DEBUG_EVENT *ev = (DEBUG_EVENT *)dbg->debug_event;
     for (;;) {
         memset(ev, 0, sizeof(DEBUG_EVENT));
@@ -407,7 +428,28 @@ int vd_wait(vd_debugger_t *dbg)
                 ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
                 continue;
             }
-            /* 其他异常（访问违规等）：交给应用，若未处理则继续 */
+            /* 其他异常（访问违规等）：先查是否被 catch 捕获 */
+            {
+                int signo = vd_win_exception_signal(code);
+                if (signo > 0 && signo != 5 && vd_catch_common_has(dbg, signo)) {
+                    HANDLE hThread = OpenThread(THREAD_ALL_ACCESS, FALSE, ev->dwThreadId);
+                    if (hThread) {
+                        CONTEXT ctx;
+                        memset(&ctx, 0, sizeof(ctx));
+                        ctx.ContextFlags = CONTEXT_FULL;
+                        GetThreadContext(hThread, &ctx);
+                        dbg->h_thread = hThread;
+                        dbg->stop_addr = (unsigned long long)ctx.Rip;
+                    }
+                    vd_catch_common_hit(dbg, signo);
+                    dbg->catch_hit_signal = signo;
+                    dbg->stop_signal = signo;
+                    vd_frame_reset(dbg);
+                    ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+                    return signo;
+                }
+            }
+            /* 未捕获的异常：交给应用，若未处理则继续 */
             ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
             continue;
         }

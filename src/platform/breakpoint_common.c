@@ -226,3 +226,67 @@ void vd_watch_clear_all(vd_debugger_t *dbg)
     }
     vd_watch_common_free(dbg);
 }
+
+/* ---- 捕获点（信号 / 异常断点）---- */
+
+void vd_catch_common_init(vd_debugger_t *dbg)
+{
+    dbg->catches = NULL;
+    dbg->catch_count = 0;
+    dbg->catch_cap = 0;
+}
+
+void vd_catch_common_free(vd_debugger_t *dbg)
+{
+    for (int i = 0; i < dbg->catch_count; ++i) free(dbg->catches[i].name);
+    free(dbg->catches);
+    dbg->catches = NULL;
+    dbg->catch_count = dbg->catch_cap = 0;
+}
+
+int vd_catch_common_has(vd_debugger_t *dbg, int signo)
+{
+    if (!dbg) return 0;
+    for (int i = 0; i < dbg->catch_count; ++i)
+        if (dbg->catches[i].enabled && dbg->catches[i].signo == signo)
+            return 1;
+    return 0;
+}
+
+void vd_catch_common_hit(vd_debugger_t *dbg, int signo)
+{
+    if (!dbg) return;
+    for (int i = 0; i < dbg->catch_count; ++i)
+        if (dbg->catches[i].enabled && dbg->catches[i].signo == signo)
+            ++dbg->catches[i].hit_count;
+}
+
+int vd_catch_common_add(vd_debugger_t *dbg, int signo, const char *name)
+{
+    if (!dbg || signo <= 0) return -1;
+    if (vd_catch_common_has(dbg, signo)) return 0;
+
+    if (dbg->catch_count >= dbg->catch_cap) {
+        int cap = dbg->catch_cap ? dbg->catch_cap * 2 : 4;
+        dbg->catches = vd_xrealloc(dbg->catches, sizeof(vd_catchpoint_t) * cap);
+        dbg->catch_cap = cap;
+    }
+    vd_catchpoint_t *c = &dbg->catches[dbg->catch_count];
+    memset(c, 0, sizeof(*c));
+    c->signo = signo;
+    c->enabled = 1;
+    c->name = vd_xstrdup(name ? name : vd_signal_name(signo));
+    ++dbg->catch_count;
+    return 0;
+}
+
+int vd_catch_common_remove(vd_debugger_t *dbg, int number)
+{
+    if (!dbg || number < 1 || number > dbg->catch_count) return -1;
+    vd_catchpoint_t *c = &dbg->catches[number - 1];
+    free(c->name);
+    memmove(&dbg->catches[number - 1], &dbg->catches[number],
+            sizeof(vd_catchpoint_t) * (dbg->catch_count - number));
+    --dbg->catch_count;
+    return 0;
+}

@@ -119,6 +119,50 @@ const vd_breakpoint_t *vd_breakpoints(const vd_debugger_t *dbg, int *count)
     return dbg->bps;
 }
 
+/* ---- 信号捕获点 ---- */
+
+static const char *const vd_signal_names[] = {
+    NULL, "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT",
+    "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2",
+    "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT",
+    "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU",
+    "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"
+};
+
+const char *vd_signal_name(int signo)
+{
+    static char buf[24];
+    if (signo > 0 && signo < (int)(sizeof(vd_signal_names) / sizeof(vd_signal_names[0]))
+        && vd_signal_names[signo])
+        return vd_signal_names[signo];
+    snprintf(buf, sizeof(buf), "SIG%d", signo);
+    return buf;
+}
+
+vd_status_t vd_catch(vd_debugger_t *dbg, int signo, const char *name)
+{
+    if (!dbg || signo <= 0) return VD_ERR_INVAL;
+    return vd_catch_common_add(dbg, signo, name) == 0 ? VD_OK : VD_ERR_INVAL;
+}
+
+vd_status_t vd_delete_catchpoint(vd_debugger_t *dbg, int number)
+{
+    if (!dbg) return VD_ERR_INVAL;
+    return vd_catch_common_remove(dbg, number) == 0 ? VD_OK : VD_ERR_NOTFOUND;
+}
+
+const vd_catchpoint_t *vd_catchpoints(const vd_debugger_t *dbg, int *count)
+{
+    if (!dbg) return NULL;
+    if (count) *count = dbg->catch_count;
+    return dbg->catches;
+}
+
+int vd_caught_signal(const vd_debugger_t *dbg)
+{
+    return dbg ? dbg->catch_hit_signal : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* 符号公共 API                                                        */
 /* ------------------------------------------------------------------ */

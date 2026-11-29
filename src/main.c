@@ -174,9 +174,66 @@ static void cmd_watch(const char *arg)  { cmd_watch_impl(arg, 0, "写监视点")
 static void cmd_rwatch(const char *arg) { cmd_watch_impl(arg, 1, "读监视点"); }
 static void cmd_awatch(const char *arg) { cmd_watch_impl(arg, 2, "读写监视点"); }
 
+/* ASCII 大小写无关比较（标准 C，避免 strcasecmp 的平台差异） */
+static int vd_strieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+        ++a; ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* 把信号名（SIGSEGV / segv / 11）解析为信号编号；失败返回 0 */
+static int parse_signal(const char *name)
+{
+    if (!name || !*name) return 0;
+    if (isdigit((unsigned char)*name)) return atoi(name);
+    /* 与 vd_signal_name 的表格反向比较 */
+    for (int s = 1; s <= 31; ++s) {
+        const char *n = vd_signal_name(s);
+        if (vd_strieq(name, n)) return s;
+        /* 允许省略 SIG 前缀，如 segv */
+        if (strncmp(n, "SIG", 3) == 0 && vd_strieq(name, n + 3)) return s;
+    }
+    return 0;
+}
+
+static void cmd_catch(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: catch <信号名|编号>，如 catch SIGSEGV\n"); return; }
+    int signo = parse_signal(arg);
+    if (signo <= 0) { print_error("未知信号，试用 catch SIGSEGV 或 catch 11"); return; }
+    if (vd_catch(g_dbg, signo, arg) == VD_OK)
+        printf(COLOR_GREEN "✓ " COLOR_RESET "已捕获信号: %s (%s)\n",
+               vd_signal_name(signo), arg);
+    else
+        print_error("设置捕获点失败");
+}
+
+static void cmd_info_catch(void)
+{
+    int count = 0;
+    const vd_catchpoint_t *cs = vd_catchpoints(g_dbg, &count);
+    if (!cs || count == 0) { printf("当前没有捕获点。\n"); return; }
+    printf("%-4s %-12s %-10s %-8s %s\n",
+           "编号", "信号", "编号值", "命中", "状态");
+    printf("%-4s %-12s %-10s %-8s %s\n",
+           "----", "------------", "----------", "--------", "------");
+    for (int i = 0; i < count; ++i) {
+        printf("%-4d %-12s %-10d %-8d %s\n",
+               i + 1, cs[i].name ? cs[i].name : vd_signal_name(cs[i].signo),
+               cs[i].signo, cs[i].hit_count,
+               cs[i].enabled ? "启用" : "禁用");
+    }
+}
+
 static void cmd_delete(const char *arg)
 {
-    if (!arg || !*arg) { printf("用法: delete <编号> | delete watch <编号>\n"); return; }
+    if (!arg || !*arg) { printf("用法: delete <编号> | delete watch <编号> | delete catch <编号>\n"); return; }
 
     if (strncmp(arg, "watch", 5) == 0 &&
         (arg[5] == '\0' || isspace((unsigned char)arg[5]))) {
@@ -186,6 +243,17 @@ static void cmd_delete(const char *arg)
             print_status("监视点已删除");
         else
             print_error("无效的监视点编号");
+        return;
+    }
+
+    if (strncmp(arg, "catch", 5) == 0 &&
+        (arg[5] == '\0' || isspace((unsigned char)arg[5]))) {
+        const char *p = arg + 5;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (vd_delete_catchpoint(g_dbg, atoi(p)) == VD_OK)
+            print_status("捕获点已删除");
+        else
+            print_error("无效的捕获点编号");
         return;
     }
 
@@ -201,8 +269,10 @@ static void cmd_continue(void)
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_continue(g_dbg) != VD_OK) { print_error("继续失败"); return; }
     if (!vd_is_running(g_dbg)) { printf("程序已退出。\n"); return; }
-    int sig = g_dbg ? 0 : 0; /* 占位，停止原因由 where 展示 */
-    (void)sig;
+    int caught = vd_caught_signal(g_dbg);
+    if (caught > 0)
+        printf(COLOR_RED "✗ " COLOR_RESET "捕获到信号 " COLOR_BOLD "%s" COLOR_RESET
+               " (%d)，程序已停在信号现场。\n", vd_signal_name(caught), caught);
     printf("已停止。输入 " COLOR_CYAN "where" COLOR_RESET " 查看位置。\n");
 }
 
@@ -529,11 +599,13 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "watch") == 0) cmd_watch(arg);
     else if (strcmp(cmd, "rwatch") == 0) cmd_rwatch(arg);
     else if (strcmp(cmd, "awatch") == 0) cmd_awatch(arg);
+    else if (strcmp(cmd, "catch") == 0) cmd_catch(arg);
     else if (strcmp(cmd, "info") == 0 && arg) {
         if (strcmp(arg, "break") == 0) cmd_info_break();
         else if (strcmp(arg, "locals") == 0) cmd_info_locals();
         else if (strcmp(arg, "watch") == 0) cmd_info_watch();
-        else printf("用法: info <break|locals|watch>\n");
+        else if (strcmp(arg, "catch") == 0) cmd_info_catch();
+        else printf("用法: info <break|locals|watch|catch>\n");
     }
     else if (strcmp(cmd, "delete") == 0) cmd_delete(arg);
     else if (strcmp(cmd, "continue") == 0 || strcmp(cmd, "c") == 0) cmd_continue();

@@ -85,6 +85,23 @@ static const vd_doc_t g_docs[] = {
         "veridoc> info watch"
     },
     {
+        "catch",
+        "捕获信号（信号断点）",
+        "catch <信号名|编号>",
+        "当被调试进程收到指定信号时停下，便于在崩溃现场检查调用栈与变量。"
+        "信号名大小写不敏感，可省略 SIG 前缀（如 catch SIGSEGV、catch segv、catch 11）。"
+        "常见：SIGSEGV(11) 非法内存访问、SIGFPE(8) 算术异常、SIGABRT(6) 异常终止。"
+        "SIGTRAP 由断点机制专用，不可捕获。",
+        "veridoc> catch SIGSEGV\nveridoc> run\nveridoc> backtrace"
+    },
+    {
+        "info catch",
+        "列出所有捕获点",
+        "info catch",
+        "显示每个捕获点的编号、信号名、编号值与命中次数。",
+        "veridoc> info catch"
+    },
+    {
         "continue",
         "继续运行到下一个断点或程序结束",
         "continue",

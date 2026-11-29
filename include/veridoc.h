@@ -59,6 +59,16 @@ typedef struct vd_watchpoint {
 } vd_watchpoint_t;
 
 /* ------------------------------------------------------------------ */
+/* 捕获点（信号 / 异常断点）                                            */
+/* ------------------------------------------------------------------ */
+typedef struct vd_catchpoint {
+    int signo;               /* 信号编号（POSIX signal(7) / Windows 映射） */
+    char *name;              /* 用户给出的名称，如 "SIGSEGV" */
+    int enabled;
+    int hit_count;
+} vd_catchpoint_t;
+
+/* ------------------------------------------------------------------ */
 /* 栈帧                                                                */
 /* ------------------------------------------------------------------ */
 typedef struct vd_frame {
@@ -151,6 +161,21 @@ vd_status_t vd_delete_breakpoint(vd_debugger_t *dbg, int number);
 
 /** 获取断点数组与数量（由调试器管理，调用者不要释放）。 */
 const vd_breakpoint_t *vd_breakpoints(const vd_debugger_t *dbg, int *count);
+
+/** 设置信号捕获点：当被调试进程收到 signo 时停下。name 如 "SIGSEGV"。 */
+vd_status_t vd_catch(vd_debugger_t *dbg, int signo, const char *name);
+
+/** 按编号删除捕获点（编号从 1 开始）。 */
+vd_status_t vd_delete_catchpoint(vd_debugger_t *dbg, int number);
+
+/** 获取捕获点数组与数量（由调试器管理，调用者不要释放）。 */
+const vd_catchpoint_t *vd_catchpoints(const vd_debugger_t *dbg, int *count);
+
+/** 信号编号转名称（如 11 -> "SIGSEGV"）；未知返回 "SIG?" 或数字串。 */
+const char *vd_signal_name(int signo);
+
+/** 本次停止是否由信号捕获点触发：返回信号编号，0 表示普通停止。 */
+int vd_caught_signal(const vd_debugger_t *dbg);
 
 /* ------------------------------------------------------------------ */
 /* 寄存器与内存                                                        */

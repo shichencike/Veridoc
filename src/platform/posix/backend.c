@@ -120,6 +120,7 @@ vd_debugger_t *vd_create(void)
     dbg->pid = -1;
     vd_bp_common_init(dbg);
     vd_watch_common_init(dbg);
+    vd_catch_common_init(dbg);
     return dbg;
 }
 
@@ -132,6 +133,7 @@ void vd_destroy(vd_debugger_t *dbg)
     free(dbg->args);
 
     vd_watch_clear_all(dbg);
+    vd_catch_common_free(dbg);
     vd_bp_common_free(dbg);
     vd_sym_free(dbg);
     vd_lines_free(dbg);
@@ -252,8 +254,19 @@ int vd_wait(vd_debugger_t *dbg)
         if (!WIFSTOPPED(status)) return VD_ERR_STATE;
 
         dbg->stop_signal = WSTOPSIG(status);
+        dbg->catch_hit_signal = 0;
         vd_regs_t regs;
         if (vd_get_regs(dbg, &regs) == VD_OK) dbg->stop_addr = regs.rip;
+
+        /* 信号捕获点：非 SIGTRAP 信号若被显式捕获，停下并记录现场。
+           SIGTRAP 由软件断点 / 单步机制专用，不走捕获点路径。 */
+        if (dbg->stop_signal != SIGTRAP &&
+            vd_catch_common_has(dbg, dbg->stop_signal)) {
+            vd_catch_common_hit(dbg, dbg->stop_signal);
+            dbg->catch_hit_signal = dbg->stop_signal;
+            vd_frame_reset(dbg);
+            return dbg->stop_signal;
+        }
 
         /* 数据断点命中：DR6 的 B0-B3 标记对应调试寄存器 */
         if (dbg->stop_signal == SIGTRAP) {

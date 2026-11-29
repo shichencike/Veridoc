@@ -203,6 +203,11 @@ struct vd_debugger {
     int watch_count;
     int watch_cap;
 
+    /* 捕获点（信号 / 异常断点，公共层管理） */
+    vd_catchpoint_t *catches;
+    int catch_count;
+    int catch_cap;
+
     /* 命令行参数 */
     char **args;
     int argc;
@@ -222,6 +227,7 @@ struct vd_debugger {
     /* 当前停止状态 */
     int stop_signal;
     unsigned long long stop_addr;
+    int catch_hit_signal;    /* >0 表示本次停止由该信号捕获点触发 */
 
     /* 当前选中栈帧（0 = 栈顶）；saved_regs 是该帧求值上下文 */
     int cur_frame;
@@ -261,6 +267,14 @@ int  vd_watch_common_add(vd_debugger_t *dbg, unsigned long long addr,
 int  vd_watch_common_remove(vd_debugger_t *dbg, int number);
 vd_watchpoint_t *vd_watch_common_find_by_dr(vd_debugger_t *dbg, int dr);
 void vd_watch_clear_all(vd_debugger_t *dbg);
+
+/* ---- 捕获点公共管理（platform/breakpoint_common.c）---- */
+void vd_catch_common_init(vd_debugger_t *dbg);
+void vd_catch_common_free(vd_debugger_t *dbg);
+int  vd_catch_common_add(vd_debugger_t *dbg, int signo, const char *name);
+int  vd_catch_common_remove(vd_debugger_t *dbg, int number);
+int  vd_catch_common_has(vd_debugger_t *dbg, int signo);
+void vd_catch_common_hit(vd_debugger_t *dbg, int signo);
 
 /* ---- 平台后端实现：调试寄存器（DR0-DR3 / DR6 / DR7）---- */
 /* type: 0 = 写, 1 = 读, 2 = 读写；size: 1 / 2 / 4 / 8 */

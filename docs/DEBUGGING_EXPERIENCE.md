@@ -392,6 +392,56 @@ gdb 用 `print` 求表达式、`x/Nxb` 看内存，Veridoc 用更简洁的 `prin
 这两项把调试器的"观察"能力补成两层：`print` 面向有类型的语义值，`x` 面向无类型的原始字节。
 它们与条件断点共享同一套表达式引擎，印证了"解析器只写一次、多处复用"的设计收益。
 
+## 第十二轮：信号捕获与崩溃现场调试
+
+### catch：把崩溃变成可检查的停止点
+
+程序崩溃（段错误、除零）时，普通调试器要么直接退出，要么打印一段晦涩的信号编号。
+`catch <信号名|编号>` 让崩溃成为和普通断点一样可检查的停止点：停下后立刻能 `where`、
+`backtrace`、`print`，看到崩溃瞬间的完整现场。
+
+用 `tests/fixtures/crash_demo.c`（故意写空指针）实测：
+
+```
+veridoc> catch SIGSEGV
+✓ 已捕获信号: SIGSEGV (SIGSEGV)
+veridoc> run
+veridoc> continue
+✗ 捕获到信号 SIGSEGV (11)，程序已停在信号现场。
+veridoc> where
+函数: crash_here
+源码: crash_demo.c:16      # 正是 *null_ptr = local 那一行
+veridoc> backtrace
+=> #0  crash_here  at crash_demo.c:16
+   #1  main        at crash_demo.c:26
+```
+
+定位精确到触发指令，调用栈完整。除零用 `catch SIGFPE` 同样停在除号那一行。
+
+### 双平台信号模型的统一
+
+POSIX 侧：被调试进程收到信号时 ptrace 会先 stop，`vd_wait` 在 `WSTOPSIG` 判断该信号是否在
+捕获点列表中，命中则记录现场并停下；SIGTRAP 保留给软件断点/单步专用，不走捕获路径。
+
+Windows 侧没有 POSIX 信号，改为把 Win32 异常码映射为统一编号：
+`EXCEPTION_ACCESS_VIOLATION → 11(SIGSEGV)`、`EXCEPTION_INT_DIVIDE_BY_ZERO → 8(SIGFPE)`、
+`EXCEPTION_ILLEGAL_INSTRUCTION → 4(SIGILL)` 等。命中捕获点时用 `DBG_CONTINUE` 消化异常并停下，
+未命中则 `DBG_EXCEPTION_NOT_HANDLED` 交还应用——和原有行为一致，不破坏未捕获异常的传递。
+
+这样上层 `catch SIGSEGV` 在 Linux 与 Windows 上是同一套语义，命令与输出完全一致。
+
+### 语法细节
+
+信号名大小写不敏感、可省略 `SIG` 前缀：`catch SIGSEGV`、`catch segv`、`catch 11` 三者等价，
+命中计数在 `info catch` 中可见，`delete catch <编号>` 删除。为避免依赖平台差异，
+大小写比较用标准 C 手写，未使用 `strcasecmp` 之类非标准函数。
+
+### 结论
+
+信号捕获补齐了调试器最后一块关键场景——**事后归因**：从"程序崩了、只知道一个地址"变成
+"崩在哪一行、哪个函数、当时变量是多少"。它与断点、监视点共同构成完整的"何时停"体系：
+断点停在指定位置、监视点停在数据变化、捕获点停在异常发生。
+
 ## 已知边界（实测）
 
 - 复合类型已支持 C/C++ 结构体/类/联合体、数组、`std::vector`、`std::string`、`std::map` 与位域
@@ -414,3 +464,6 @@ gdb 用 `print` 求表达式、`x/Nxb` 看内存，Veridoc 用更简洁的 `prin
 - `x` 命令单次最多读取 4096 字节，无法读取非法地址（会提示错误）；不解析数据类型，
   只做原始字节转储。
 - 多线程程序仅跟踪当前线程，未实现线程切换。
+- 信号捕获停在信号现场后，继续运行时信号会被交还给进程（POSIX 转发、Windows 交还异常），
+  因此未修复故障原因就 `continue` 会再次触发同一信号；`SIGTRAP` 由断点/单步机制专用，不可捕获；
+  捕获点只负责"停下与检查"，不改变信号本身的处理语义。

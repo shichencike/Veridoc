@@ -246,6 +246,23 @@ check "x 输出十六进制字节" "$OUT" "0x0000"
 check "x 输出 ASCII 区" "$OUT" " |"
 check "x 帮助文档" "$OUT" "用法: x <地址|寄存器>"
 
+echo "[测试 23] 信号捕获（catch）：崩溃现场调试"
+gcc -g -O0 -o build-cmake/crash-test tests/fixtures/crash_demo.c || exit 1
+OUT=$(printf 'catch SIGSEGV\nrun\ncontinue\ninfo catch\nwhere\nbacktrace\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "catch 设置成功" "$OUT" "已捕获信号: SIGSEGV"
+check "捕获信号后停下" "$OUT" "捕获到信号 SIGSEGV (11)"
+check "捕获点命中计数" "$OUT" "1        启用"
+check "停在崩溃函数" "$OUT" "函数: crash_here"
+check "崩溃现场可回溯调用栈" "$OUT" "crash_here  at"
+
+OUT=$(printf 'catch segv\ninfo catch\ndelete catch 1\ninfo catch\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "catch 支持省略 SIG 前缀" "$OUT" "已捕获信号: SIGSEGV (segv)"
+check "删除捕获点" "$OUT" "捕获点已删除"
+check "删除后捕获点列表为空" "$OUT" "当前没有捕获点"
+
+OUT=$(printf 'catch 11\ninfo catch\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "catch 支持数字编号" "$OUT" "已捕获信号: SIGSEGV (11)"
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
