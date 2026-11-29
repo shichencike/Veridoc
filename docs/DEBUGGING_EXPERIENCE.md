@@ -127,11 +127,49 @@ DWARF 聚合类型（structure/class/union）的成员、继承基类偏移、`D
 数组访问与结构体展开复用同一套类型树和路径解析器，`arr[i]` 与 `obj.field` 可任意组合
 （如 `pts[1].x`），无需为数组单独实现一套求值逻辑。
 
+## 第五轮：C++ STL 容器（`std::vector`）
+
+### 被调试程序
+
+`tests/fixtures/stl_demo.cpp`：`vector<int> v`、`vector<double> d`、`vector<Item> items` 与空
+`vector<int> empty`。`g++ -g -O0` 编译，断点设在初始化完成后的第 20 行。
+
+### 实测结果
+
+| 场景 | 结果 |
+|---|---|
+| `print v` | `[10, 20, 30]`，元素个数运行时算出 |
+| `print v[1]` | `20` |
+| `print d` | `[1.5, 2.5]`，浮点元素按类型格式化 |
+| `print items` | `[{id = 1, weight = 3.25}]`，结构体元素逐项展开 |
+| `print items[0].weight` | `3.25`，索引后再取成员 |
+| `print empty` | `[]`，空容器不读指针 |
+| `set v[1] = 99` | 写入后 `v = [10, 99, 30]` |
+
+> 实现要点：`std::vector` 在 DWARF 里是 `class_type`，内部三指针 `_M_start`/`_M_finish`/
+> `_M_end_of_storage` 藏在四层继承链（`vector` → `_Vector_base` → `_Vector_impl` →
+> `_Vector_impl_data`）里。加载器沿继承链递归定位 `_M_start`/`_M_finish` 的偏移与元素类型，
+> 求值时用 `(finish - start) / sizeof(T)` 动态算元素个数。这要求把 DWARF 递归深度从 4 放宽到 8，
+> 否则最底层的指针成员根本不会被解码。元素类型借用 `_M_start`（`pointer` typedef → `T*`）的
+> 指向类型描述，复用已有的 `elem_size`/`elem_encoding`/`elem_type`，无需引入 libstdc++ 运行时。
+
+### 与 gdb 的对照
+
+gdb 能直接调用 STL 的 `operator[]` 打印 `vector`，Veridoc 不执行被调试进程代码，而是纯靠
+DWARF + 内存读取还原容器内容——在不打断进程、不依赖 C++ 运行时的前提下得到等价结果。
+
+### 结论
+
+STL 容器本质是"元素个数运行时可知的聚合类型"，复用数组的类型树与路径解析器即可支持，
+`v[i].field` 与结构体的 `obj.field` 走同一套逻辑。下一步若要覆盖 `std::string`、
+`std::map` 等，可为 `vd_type_desc_t` 增加更多容器语义分支。
+
 ## 已知边界（实测）
 
-- 复合类型已支持 C/C++ 结构体/类/联合体与数组的展开（嵌套路径、`ptr->field`、`this->field`、
-  `arr[i]`、`p[i]` 与聚合摘要），但多维数组索引、C++ STL 容器（如 `std::vector`）元素仍需
-  专门解析；DWARF 复杂 location 操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
+- 复合类型已支持 C/C++ 结构体/类/联合体、数组与 `std::vector` 的展开（嵌套路径、
+  `ptr->field`、`this->field`、`arr[i]`、`p[i]`、`v[i]` 与聚合摘要），但多维数组索引、
+  其他 STL 容器（`std::string`、`std::map`、`std::list` 等）仍需专门解析；DWARF 复杂 location
+  操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
 - 位于寄存器中的变量不支持 `set`（返回"暂不支持"），需要编译器把变量 spill 到栈。
 - MSVC 的 PDB 调试信息不支持；Windows 走 PE 内嵌 DWARF（MinGW `-g`）。
 - 多线程程序仅跟踪当前线程，未实现线程切换。

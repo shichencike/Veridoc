@@ -150,6 +150,21 @@ check "指针索引读取" "$OUT" "p\[2\] = 30"
 check "数组元素写入并读回" "$OUT" "nums\[2\] = 99"
 check "结构体数组元素写入并读回" "$OUT" "pts\[0\].y = 77"
 
+echo "[测试 15] STL vector 摘要、索引读写与元素类型"
+if command -v g++ >/dev/null 2>&1; then
+    g++ -g -O0 -o build-cmake/stl-test tests/fixtures/stl_demo.cpp || exit 1
+    OUT=$(printf 'break stl_demo.cpp:20\nrun\ncontinue\nprint v\nprint v[1]\nprint d\nprint items\nprint items[0].weight\nprint empty\nset v[1] = 99\nprint v\nquit\n' | timeout 20 ./veridoc build-cmake/stl-test 2>&1)
+    check "vector<int> 摘要" "$OUT" "v = \[10, 20, 30\]"
+    check "vector<int> 索引读取" "$OUT" "v\[1\] = 20"
+    check "vector<double> 摘要" "$OUT" "d = \[1.5, 2.5\]"
+    check "vector<struct> 摘要" "$OUT" "items = \[{id = 1, weight = 3.25}\]"
+    check "vector 元素成员读取" "$OUT" "items\[0\].weight = 3.25"
+    check "空 vector 摘要" "$OUT" "empty = \[\]"
+    check "vector 索引写入并读回" "$OUT" "v = \[10, 99, 30\]"
+else
+    echo "  跳过（未安装 g++）"
+fi
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

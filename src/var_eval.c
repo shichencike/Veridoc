@@ -432,12 +432,19 @@ static int resolve_member_path_by_type(vd_type_desc_t *type, const char *path,
             char *ep = NULL;
             unsigned long idx = strtoul(ibuf, &ep, 10);
             if (ep == ibuf || *ep != '\0') return -1;
-            if (!cur || !cur->elem_size) return -1;
-            if (cur->elem_count && idx >= cur->elem_count) return -1;
-            *offset += idx * cur->elem_size;
-            *encoding = cur->elem_encoding;
-            *byte_size = cur->elem_size;
-            cur = cur->elem_type;
+            /* STL vector 的元素信息借用 _M_start 指针类型；个数运行时未知，不越界检查 */
+            vd_type_desc_t *elem = cur;
+            int dynamic = 0;
+            if (cur && cur->is_stl_vector && cur->stl_elem_ptr) {
+                elem = cur->stl_elem_ptr;
+                dynamic = 1;
+            }
+            if (!elem || !elem->elem_size) return -1;
+            if (!dynamic && elem->elem_count && idx >= elem->elem_count) return -1;
+            *offset += idx * elem->elem_size;
+            *encoding = elem->elem_encoding;
+            *byte_size = elem->elem_size;
+            cur = elem->elem_type;
             path = close + 1;
         } else {
             const char *end = path;
@@ -487,6 +494,40 @@ static char *format_aggregate(const vd_debugger_t *dbg, unsigned long long base,
 
     char buf[512];
     size_t used = 0;
+
+    /* std::vector：元素个数运行时由 _M_finish - _M_start 算出，
+     * 元素大小/编码/类型借用 stl_elem_ptr（T* 的描述）。 */
+    if (td->is_stl_vector && td->stl_elem_ptr) {
+        unsigned long long begin = read_int(dbg, base + td->stl_begin_off, sizeof(void *), 0);
+        unsigned long long end = read_int(dbg, base + td->stl_end_off, sizeof(void *), 0);
+        unsigned long esz = td->stl_elem_ptr->elem_size;
+        unsigned long n = (esz && end >= begin) ? (unsigned long)((end - begin) / esz) : 0;
+        if (n > 16) n = 16;
+        buf[used++] = '[';
+        vd_type_desc_t *et = td->stl_elem_ptr->elem_type;
+        for (unsigned long i = 0; i < n && used + 64 < sizeof(buf); ++i) {
+            if (used > 1) { buf[used++] = ','; buf[used++] = ' '; }
+            size_t room = sizeof(buf) - used;
+            unsigned long long a = begin + i * esz;
+            if (et) {
+                char *sub = format_aggregate(dbg, a, et, depth + 1);
+                snprintf(buf + used, room, "%s", sub);
+                free(sub);
+            } else {
+                int sgn = (td->stl_elem_ptr->elem_encoding == VD_ATE_signed ||
+                           td->stl_elem_ptr->elem_encoding == VD_ATE_signed_char ||
+                           td->stl_elem_ptr->elem_encoding == VD_ATE_float);
+                unsigned long long raw = read_int(dbg, a, esz, sgn);
+                char *val = format_value(td->stl_elem_ptr->elem_encoding, esz, raw);
+                snprintf(buf + used, room, "%s", val);
+                free(val);
+            }
+            used += strlen(buf + used);
+        }
+        if (used + 1 < sizeof(buf)) buf[used++] = ']';
+        buf[used] = '\0';
+        return vd_xstrdup(buf);
+    }
 
     if (td->is_array) {
         buf[used++] = '[';
@@ -590,6 +631,9 @@ static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
         /* 指针变量的 [index]：先取指针值作为基址，再按指向类型步长偏移 */
         if (path && path[0] == '[' && v->type && v->type->is_pointer)
             obj_addr = read_int(dbg, obj_addr, v->byte_size, 0);
+        /* STL vector 的 [index]：先读 _M_start 指针作为元素基址 */
+        if (path && path[0] == '[' && v->type && v->type->is_stl_vector)
+            obj_addr = read_int(dbg, obj_addr + v->type->stl_begin_off, sizeof(void *), 0);
         if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
             return NULL;
     }
@@ -758,6 +802,9 @@ vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *va
         /* 指针变量的 [index]：先取指针值作为基址 */
         if (path && path[0] == '[' && v->type && v->type->is_pointer)
             obj_addr = read_int(dbg, obj_addr, v->byte_size, 0);
+        /* STL vector 的 [index]：先读 _M_start 指针作为元素基址 */
+        if (path && path[0] == '[' && v->type && v->type->is_stl_vector)
+            obj_addr = read_int(dbg, obj_addr + v->type->stl_begin_off, sizeof(void *), 0);
         if (resolve_member_path(v, path, &offset, &encoding, &byte_size, &nested) != 0)
             return VD_ERR_NOTFOUND;
     }

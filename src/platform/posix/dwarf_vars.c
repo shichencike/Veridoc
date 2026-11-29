@@ -260,6 +260,52 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                          int *encoding, unsigned long *byte_size,
                          vd_type_desc_t **out_type, int depth);
 
+/* 沿类型树（含继承基类与嵌套成员）递归查找指定名字的成员，累加偏移。
+ * 用于定位 std::vector 内部的 _M_start / _M_finish 指针。 */
+static int find_member_rec(vd_type_desc_t *td, unsigned long base,
+                           const char *name, unsigned long *off,
+                           vd_member_desc_t **out, int depth)
+{
+    if (!td || depth > 12) return 0;
+    for (int i = 0; i < td->member_count; ++i) {
+        vd_member_desc_t *m = &td->members[i];
+        if (m->name && strcmp(m->name, name) == 0) {
+            *off = base + m->offset;
+            *out = m;
+            return 1;
+        }
+    }
+    for (int i = 0; i < td->member_count; ++i) {
+        vd_member_desc_t *m = &td->members[i];
+        if (m->nested &&
+            find_member_rec(m->nested, base + m->offset, name, off, out, depth + 1))
+            return 1;
+    }
+    return 0;
+}
+
+/* 把 std::vector 的聚合类型补充为容器语义：定位 _M_start/_M_finish，
+ * 元素类型借用 _M_start 指针类型的 elem_* 字段。 */
+static void setup_stl_container(vd_type_desc_t *td)
+{
+    if (!td || !td->name) return;
+    int is_vector = (strstr(td->name, "vector<") != NULL);
+    if (!is_vector) return;
+
+    unsigned long start_off = 0, finish_off = 0;
+    vd_member_desc_t *start = NULL, *finish = NULL;
+    if (!find_member_rec(td, 0, "_M_start", &start_off, &start, 0) ||
+        !find_member_rec(td, 0, "_M_finish", &finish_off, &finish, 0))
+        return;
+    /* _M_start 的类型是 typedef pointer -> T*，解引用后为 is_pointer 描述 */
+    if (!start->nested || !start->nested->is_pointer) return;
+
+    td->is_stl_vector = 1;
+    td->stl_begin_off = start_off;
+    td->stl_end_off = finish_off;
+    td->stl_elem_ptr = start->nested;   /* 借用，不单独释放 */
+}
+
 /* 读取数组元素个数：优先 DW_AT_count，否则 upper_bound + 1；多维数组累乘 */
 static unsigned long array_elem_count(Dwarf_Debug dw, Dwarf_Die die)
 {
@@ -295,7 +341,7 @@ static unsigned long array_elem_count(Dwarf_Debug dw, Dwarf_Die die)
 static void load_members(Dwarf_Debug dw, Dwarf_Die die, vd_type_desc_t *td,
                          unsigned long base, int depth)
 {
-    if (!td || depth > 4) return;
+    if (!td || depth > 8) return;
     Dwarf_Error err = 0;
     Dwarf_Die child = 0;
     if (dwarf_child(die, &child, &err) != DW_DLV_OK) return;
@@ -434,7 +480,7 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
             *encoding = -1;   /* 标记聚合类型（数组） */
             break;
         } else if ((tag == DW_TAG_structure_type || tag == DW_TAG_class_type ||
-                    tag == DW_TAG_union_type) && out_type && depth < 4) {
+                    tag == DW_TAG_union_type) && out_type && depth < 8) {
             /* 聚合类型：取总大小并加载成员 */
             Dwarf_Attribute a = 0;
             if (dwarf_attr(die, DW_AT_byte_size, &a, &err) == DW_DLV_OK) {
@@ -452,6 +498,7 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                 if (name) td->name = vd_xstrdup(name);
             }
             load_members(dw, die, td, 0, depth);
+            setup_stl_container(td);   /* std::vector 补充容器语义 */
             *out_type = td;
             *encoding = -1;   /* 标记聚合类型 */
             break;

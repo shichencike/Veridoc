@@ -129,6 +129,14 @@ typedef struct vd_type_desc {
     unsigned long elem_count;       /* 数组元素个数；0 = 未知 */
     int elem_encoding;              /* 元素编码；-1 = 聚合 */
     struct vd_type_desc *elem_type; /* 元素/指向的聚合类型，基础类型时为 NULL */
+
+    /* STL 容器（目前 std::vector）：元素个数运行时由两指针差算出。
+     * begin_off/end_off 是 _M_start/_M_finish 相对容器对象起始的偏移；
+     * elem_ptr 借用 _M_start 的指针类型（含 elem_size/encoding/type），
+     * 该指针仍由本类型的成员树持有并释放，此处不再单独释放。 */
+    int is_stl_vector;
+    unsigned long stl_begin_off, stl_end_off;
+    struct vd_type_desc *stl_elem_ptr;
 } vd_type_desc_t;
 
 /* 变量描述 */
