@@ -26,6 +26,7 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **监视点（数据断点）**：`watch` / `rwatch` / `awatch` 基于 x86 调试寄存器 DR0-DR3，变量被写入或读取时自动停下；表达式语法与 `print` 一致，最多 4 个硬件槽位
 - **信号捕获（崩溃调试）**：`catch <信号名|编号>` 在被调试进程收到指定信号（如 `SIGSEGV`、`SIGFPE`）时精确停在信号现场，可立即 `backtrace` / `where` / `print` 检查崩溃时的调用栈与变量；POSIX 用 ptrace 信号拦截，Windows 将异常码映射为统一信号编号
 - **until / tbreak**：`until` 在当前函数内运行到行号更大的下一条语句，一步跳出循环；`tbreak` 为一次性断点，命中一次后自动删除。二者内部共享临时断点机制，`until` 期间自动跳过循环体断点的重复命中（与 gdb 行为一致）
+- **多线程调试**：`info threads` 列出全部线程（编号 / 系统 TID / 状态 / 当前位置，`*` 标记当前线程），`thread <N>` 切换焦点线程后 `print` / `backtrace` / `list` 均作用于该线程。POSIX 端用 `PTRACE_O_TRACECLONE` 跟踪 clone 出的新线程，命中断点时 all-stop 冻结其余线程，避免恢复断点字节的窗口期内其它线程漏过同一断点
 - **PIE / ASLR 支持**：自动计算加载基址（POSIX 读 `/proc/<pid>/maps`，Windows 读 PE 映像基址）
 - **源码级定位**：POSIX 端通过 libdwarf 解析 DWARF 行号表；Windows 端可选解析 PE 内嵌 DWARF（Termux 无 libdwarf 时自动降级）
 - **源码查看**：`list` 直接展示源文件上下文，当前执行行用 `=>` 标记；支持行号、`文件:行号`、函数名定位与 `+` / `-` 翻页，停在哪里就能看到哪里
@@ -150,6 +151,8 @@ veridoc> catch SIGSEGV         # 捕获段错误，停在崩溃现场
 veridoc> info break            # 查看断点列表（含条件表达式）
 veridoc> info watch            # 查看监视点列表
 veridoc> info catch            # 查看信号捕获点
+veridoc> info threads          # 查看线程列表（* 为当前线程）
+veridoc> thread 2              # 切换到 2 号线程
 veridoc> delete 1              # 删除 1 号断点
 veridoc> delete watch 1        # 删除 1 号监视点
 veridoc> delete catch 1        # 删除 1 号捕获点
@@ -173,6 +176,8 @@ veridoc> quit                  # 退出
 | `info break` | | 列出断点 |
 | `info watch` | | 列出监视点 |
 | `info catch` | | 列出信号捕获点 |
+| `info threads` | | 列出所有线程（当前线程用 `*` 标记） |
+| `thread` | `th` | 切换当前线程 |
 | `info locals` | | 列出当前帧局部变量 |
 | `set` | | 修改当前帧局部变量 |
 | `delete` | | 删除断点 / 监视点 / 捕获点 |
@@ -196,17 +201,17 @@ veridoc> quit                  # 退出
 ## 测试与 CI
 
 ```bash
-./tests/run_tests.sh              # Linux 端到端测试（126 项）
+./tests/run_tests.sh              # Linux 端到端测试（136 项）
 ./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历、条件断点（比较/逻辑/取模/永假跳过）、监视点写触发与删除、`print` C 表达式求值（算术/比较/逻辑/寄存器）、`x` 内存查看、`catch` 信号捕获与崩溃现场回溯、`list` 源码查看、`until` 跳出循环与 `tbreak` 一次性断点（共 126 项）。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历、条件断点（比较/逻辑/取模/永假跳过）、监视点写触发与删除、`print` C 表达式求值（算术/比较/逻辑/寄存器）、`x` 内存查看、`catch` 信号捕获与崩溃现场回溯、`list` 源码查看、`until` 跳出循环与 `tbreak` 一次性断点、多线程线程表与切换（共 136 项）。
 
 GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
 
 | Job | 内容 |
 | --- | --- |
-| `linux-full` | 完整依赖构建 + 126 项端到端测试 |
+| `linux-full` | 完整依赖构建 + 136 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
 | `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
@@ -280,6 +285,7 @@ tests/
 | 条件断点（`if <表达式>`） | ✓ | ✓ | ✓ |
 | 监视点（DR0-DR3 数据断点） | ✓ (x86) | ✓ (ARM 需适配) | ✓ (x86) |
 | 信号捕获（崩溃现场调试） | ✓ | ✓ | ✓ (异常码映射) |
+| 多线程（线程表 / 切换 / all-stop） | ✓ | ✓ | ✓ (列表与切换) |
 | 寄存器 / 内存查看 / 反汇编 | ✓ | ✓ | ✓ |
 | 源码查看（`list`） | ✓ | ✓ | ✓ |
 | C 表达式求值 (`print`) | ✓ | ✓ | ✓ |

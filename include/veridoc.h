@@ -230,6 +230,32 @@ vd_status_t vd_addr_to_func(const vd_debugger_t *dbg, unsigned long long addr,
                             char *func, size_t func_len);
 
 /* ------------------------------------------------------------------ */
+/* 线程                                                                */
+/* ------------------------------------------------------------------ */
+
+/** 一个被调试线程的快照（用于 info threads）。 */
+typedef struct {
+    int number;                    /* 1 起编号，与 thread 命令一致 */
+    unsigned long long tid;        /* 系统线程 ID */
+    int current;                   /* 1 = 当前焦点线程 */
+    int stopped;                   /* 1 = 处于停止状态 */
+    unsigned long long pc;         /* 停止时的指令地址（运行中的线程为 0） */
+    char func[128];                /* 所在函数（未知则为空串） */
+    char file[256];                /* 所在源文件（未知则为空串） */
+    int line;                      /* 所在行号（0 = 未知） */
+} vd_thread_info_t;
+
+/** 获取线程快照数组（调用者用 vd_threads_free 释放）。 */
+vd_status_t vd_list_threads(vd_debugger_t *dbg, vd_thread_info_t **out, int *count);
+void vd_threads_free(vd_thread_info_t *threads, int count);
+
+/** 切换焦点线程（1 起编号）；仅停止状态下可切换。 */
+vd_status_t vd_select_thread(vd_debugger_t *dbg, int number);
+
+/** 当前焦点线程编号（1 起）；无线程时返回 0。 */
+int vd_current_thread(const vd_debugger_t *dbg);
+
+/* ------------------------------------------------------------------ */
 /* 源码查看                                                            */
 /* ------------------------------------------------------------------ */
 

@@ -51,10 +51,12 @@ vd_debugger_t *vd_create(void)
     vd_debugger_t *dbg = vd_xmalloc(sizeof(*dbg));
     memset(dbg, 0, sizeof(*dbg));
     dbg->pid = -1;
+    dbg->main_pid = -1;
     dbg->h_process = INVALID_HANDLE_VALUE;
     dbg->h_thread = INVALID_HANDLE_VALUE;
     dbg->debug_event = vd_xmalloc(sizeof(DEBUG_EVENT));
     memset(dbg->debug_event, 0, sizeof(DEBUG_EVENT));
+    vd_thread_common_init(dbg);
     vd_bp_common_init(dbg);
     vd_watch_common_init(dbg);
     vd_catch_common_init(dbg);
@@ -67,6 +69,7 @@ void vd_destroy(vd_debugger_t *dbg)
     if (dbg->running) vd_kill(dbg);
     for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
     free(dbg->args);
+    vd_thread_common_free(dbg);
     vd_watch_clear_all(dbg);
     vd_catch_common_free(dbg);
     vd_bp_common_free(dbg);
@@ -164,8 +167,14 @@ vd_status_t vd_run(vd_debugger_t *dbg)
     dbg->process_id = pi.dwProcessId;
     dbg->thread_id = pi.dwThreadId;
     dbg->pid = pi.dwProcessId;
+    dbg->main_pid = pi.dwProcessId;
     dbg->running = 1;
     vd_frame_reset(dbg);
+
+    vd_thread_common_init(dbg);
+    int ti = vd_thread_add(dbg, (long long)pi.dwThreadId);
+    if (ti >= 0) { dbg->threads[ti].started = 1; dbg->threads[ti].stopped = 1; }
+    dbg->cur_thread = (ti >= 0) ? ti : -1;
 
     /* 等待初始断点（系统在每个进程启动时会下 INT3） */
     vd_wait(dbg);
@@ -187,6 +196,8 @@ vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
     if (!DebugActiveProcess((DWORD)pid)) return VD_ERR_SYSCALL;
     dbg->process_id = (DWORD)pid;
     dbg->pid = pid;
+    dbg->main_pid = pid;
+    vd_thread_common_init(dbg);
     dbg->h_process = OpenProcess(PROCESS_ALL_ACCESS, FALSE, (DWORD)pid);
     dbg->running = 1;
     vd_wait(dbg);
@@ -355,6 +366,18 @@ int vd_wait(vd_debugger_t *dbg)
 
         switch (ev->dwDebugEventCode) {
         case EXCEPTION_DEBUG_EVENT: {
+            /* 记录事件所属线程，并把它登记为停止状态（Windows 端 all-stop 的最小实现：
+               调试事件期间只有报告事件的线程被系统挂起，这里如实标注） */
+            dbg->thread_id = ev->dwThreadId;
+            {
+                int ti2 = vd_thread_find(dbg, (long long)ev->dwThreadId);
+                if (ti2 < 0) ti2 = vd_thread_add(dbg, (long long)ev->dwThreadId);
+                if (ti2 >= 0) {
+                    dbg->cur_thread = ti2;
+                    dbg->threads[ti2].stopped = 1;
+                    dbg->threads[ti2].started = 1;
+                }
+            }
             DWORD code = ev->u.Exception.ExceptionRecord.ExceptionCode;
             if (code == EXCEPTION_BREAKPOINT) {
                 /* 获取发生异常的线程上下文 */
@@ -466,16 +489,23 @@ int vd_wait(vd_debugger_t *dbg)
             ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
             continue;
         }
-        case CREATE_THREAD_DEBUG_EVENT:
+        case CREATE_THREAD_DEBUG_EVENT: {
+            int ti = vd_thread_add(dbg, (long long)ev->dwThreadId);
+            if (ti >= 0) { dbg->threads[ti].started = 1; dbg->threads[ti].stopped = 0; }
+            ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+            continue;
+        }
         case LOAD_DLL_DEBUG_EVENT:
         case UNLOAD_DLL_DEBUG_EVENT:
         case OUTPUT_DEBUG_STRING_EVENT:
         case 10: /* RIP_INFO */
             ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
             continue;
-        case EXIT_THREAD_DEBUG_EVENT:
+        case EXIT_THREAD_DEBUG_EVENT: {
+            vd_thread_remove(dbg, (long long)ev->dwThreadId);
             ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
             continue;
+        }
         case EXIT_PROCESS_DEBUG_EVENT:
             dbg->running = 0;
             dbg->stop_signal = 0;

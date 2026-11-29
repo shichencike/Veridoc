@@ -571,6 +571,97 @@ gdb 的 `until` 语义是"运行到当前栈帧中、行号大于当前行的位
 调试循环逻辑时不必再逐行数圈数。到这一轮，单步家族已经完整：
 `step`（进入）、`next`（跳过）、`finish`（到返回）、`until`（到下一行/跳出循环）。
 
+## 第十五轮：多线程调试（线程表、切换与 all-stop）
+
+前十四轮一直把“仅跟踪主线程”列为已知边界。这一轮把它补上：一个
+`pthread` 程序能编号、列表、切换线程，且断点不会因为多线程竞争而漏检。
+
+### 测试程序
+
+```c
+static volatile int counter = 0;
+static void *worker(void *arg)
+{
+    int id = *(int *)arg;
+    for (int i = 0; i < 3; ++i) {
+        counter += id * 10 + i;   /* 第 14 行 */
+        ++steps;
+        usleep(2000);
+    }
+    return NULL;
+}
+```
+
+主线程起两个 worker，各自循环三次，因此 `worker:16` 应命中 **6 次**。
+
+### 会话
+
+```
+veridoc> break threads_demo.c:16
+veridoc> run
+veridoc> continue
+已停止。输入 where 查看位置。
+veridoc> info threads
+   编号 TID      状态 位置
+   ---- -------- ------ --------------------------------
+   1    24175    停止 ?? at threads_demo.c:36
+*  2    24176    停止 worker at threads_demo.c:16
+   3    24177    停止 worker at threads_demo.c:16
+veridoc> thread 2
+✓ 已切换到线程 2
+源码: threads_demo.c:16
+veridoc> print id
+id = 1
+veridoc> continue
+...
+```
+
+连续六次 `continue` 后再 `print id`，依次得到 `1 1 1 2 2 2`——两个线程各三次全部命中。
+
+### 实现路径
+
+**1. `dbg->pid` 保持“当前焦点线程”语义**
+后端有 38 处 `ptrace(..., dbg->pid, ...)`。把 `pid` 定义为焦点线程后，
+这些调用全部自然地作用于当前线程，无需逐个改写。另存 `main_pid`
+用于 `SIGKILL` 与 `/proc/<pid>/maps`。
+
+**2. 用 `waitpid(-1, &st, __WALL)` 接收任一线程的事件**
+`__WALL` 让 waitpid 同时接收普通子进程与 `clone` 出的线程。
+收到事件后用 `vd_thread_find` 定位，把焦点切到该线程。
+
+**3. `PTRACE_O_TRACECLONE` 跟踪新线程**
+两个坑：
+
+- 新线程首次 stop 是一个启动信号（`SIGSTOP`），必须放行，否则用户会看到
+  “停在 libc 里”的奇怪现象；
+- `PTRACE_EVENT_CLONE` 事件的 `GETEVENTMSG` 会提前告知新 tid。
+
+第一版只在 `ti < 0`（不在表中）时放行，但因为 clone 事件已把新 tid
+提前入表，新线程的启动 stop 走到了“普通停止”分支。修正方式是加
+`started` 标记：首次停下时不管 tid 是否已入表，都只放行、不报告给用户。
+
+**4. all-stop：命中后先冻结其它线程，再恢复断点字节**
+这是最关键的一步。断点就是一个 `0xCC`，命中后必须把它改回原指令，
+否则下次执行会再次命中。但在“已命中 → 已恢复字节”这个窗口里，
+其它线程如果正好跑到同一行，就会直接跳过断点。
+
+实测数据：不做 all-stop 时，6 次应命中只捕到 3 次（一个线程跑完三轮的全部命中都被漏掉）。
+
+### 一个细节：停在循环初始化行
+
+`break threads_demo.c:15`（`++steps;` 之前的 `int i = 0`）停下后 `print i` 输出一个
+乱码。反汇编后发现断点落在 `mov dword ptr [rbp-8], 0` 这条指令的**开头**——
+int3 命中时该指令尚未执行，`[rbp-8]` 还是未初始化的垃圾值。
+换到 `break threads_demo.c:16`（循环体内），`id`、`i`、`arg` 全部正确。
+这不是多线程 bug，而是“指令未执行，变量自然未就位”的正常语义。
+
+### 已知边界
+
+- POSIX 端为完整实现；Windows 端以 Debug API 维护线程表并支持列表与切换，
+  但 all-stop 依赖 `SuspendThread`，尚未在真实 Windows 主机上验证。
+- 新线程与主线程同时命中同一断点时，只报告先到的那一次。
+- 线程创建顺序就是表中顺序，线程退出后编号会重排（与 gdb 一致）。
+
 ## 已知边界（实测）
 
 - 复合类型已支持 C/C++ 结构体/类/联合体、数组、`std::vector`、`std::string`、`std::map` 与位域
@@ -592,7 +683,7 @@ gdb 的 `until` 语义是"运行到当前栈帧中、行号大于当前行的位
   函数调用、取地址/解引用等 C 运算符，也不支持 `m[k]` 这类需要调用 operator 的求值。
 - `x` 命令单次最多读取 4096 字节，无法读取非法地址（会提示错误）；不解析数据类型，
   只做原始字节转储。
-- 多线程程序仅跟踪当前线程，未实现线程切换。
+- 多线程已支持线程表、切换与 POSIX all-stop；Windows 端列表与切换已实现但未实机验证，且不支持在运行中线程上直接读取局部变量。
 - 信号捕获停在信号现场后，继续运行时信号会被交还给进程（POSIX 转发、Windows 交还异常），
   因此未修复故障原因就 `continue` 会再次触发同一信号；`SIGTRAP` 由断点/单步机制专用，不可捕获；
   捕获点只负责"停下与检查"，不改变信号本身的处理语义。

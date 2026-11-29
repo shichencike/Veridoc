@@ -6,6 +6,7 @@
  */
 #include "internal.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <signal.h>
 #include <stddef.h>
@@ -13,6 +14,7 @@
 #include <sys/types.h>
 #include <sys/user.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ */
@@ -118,6 +120,8 @@ vd_debugger_t *vd_create(void)
     vd_debugger_t *dbg = vd_xmalloc(sizeof(*dbg));
     memset(dbg, 0, sizeof(*dbg));
     dbg->pid = -1;
+    dbg->main_pid = -1;
+    vd_thread_common_init(dbg);
     vd_bp_common_init(dbg);
     vd_watch_common_init(dbg);
     vd_catch_common_init(dbg);
@@ -132,6 +136,7 @@ void vd_destroy(vd_debugger_t *dbg)
     for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
     free(dbg->args);
 
+    vd_thread_common_free(dbg);
     vd_watch_clear_all(dbg);
     vd_catch_common_free(dbg);
     vd_bp_common_free(dbg);
@@ -211,12 +216,34 @@ vd_status_t vd_run(vd_debugger_t *dbg)
     }
 
     dbg->pid = pid;
+    dbg->main_pid = pid;
     dbg->running = 1;
     vd_frame_reset(dbg);
+
+    /* 线程表：主线程先入表 */
+    vd_thread_common_init(dbg);
+    int ti = vd_thread_add(dbg, pid);
+    if (ti >= 0) {
+        dbg->threads[ti].started = 1;
+        dbg->threads[ti].stopped = 1;
+    }
+    dbg->cur_thread = (ti >= 0) ? ti : -1;
 
     int status;
     if (waitpid(pid, &status, 0) < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
     if (!WIFSTOPPED(status)) { dbg->running = 0; return VD_ERR_STATE; }
+
+    /* 让 clone 出的新线程也被跟踪，并在退出时收到事件 */
+    unsigned long opts = (unsigned long)(PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXIT);
+#ifdef PTRACE_O_EXITKILL
+    if (ptrace(PTRACE_SETOPTIONS, pid, NULL,
+               (void *)(opts | (unsigned long)PTRACE_O_EXITKILL)) < 0) {
+        opts &= ~(unsigned long)PTRACE_O_EXITKILL;
+        ptrace(PTRACE_SETOPTIONS, pid, NULL, (void *)opts);
+    }
+#else
+    ptrace(PTRACE_SETOPTIONS, pid, NULL, (void *)opts);
+#endif
 
     if (ptrace(PTRACE_CONT, pid, NULL, NULL) < 0) return VD_ERR_SYSCALL;
     if (vd_wait(dbg) < 0) return VD_ERR_SYSCALL;
@@ -227,14 +254,87 @@ vd_status_t vd_run(vd_debugger_t *dbg)
     return VD_OK;
 }
 
+/* attach 一个已在运行的多线程进程时，把 /proc/pid/task 下的线程一并纳入 */
+static void attach_existing_threads(vd_debugger_t *dbg, pid_t pid)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        pid_t t = (pid_t)atoi(e->d_name);
+        if (t == pid) continue;
+        if (ptrace(PTRACE_ATTACH, t, NULL, NULL) != 0) continue;
+        int st;
+        if (waitpid(t, &st, __WALL) > 0 && WIFSTOPPED(st)) {
+            int i = vd_thread_add(dbg, (long long)t);
+            if (i >= 0) { dbg->threads[i].stopped = 1; dbg->threads[i].started = 1; }
+        }
+    }
+    closedir(d);
+}
+
 vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
 {
     if (!dbg || pid <= 0) return VD_ERR_INVAL;
     if (ptrace(PTRACE_ATTACH, pid, NULL, NULL) < 0) return VD_ERR_SYSCALL;
     dbg->pid = pid;
+    dbg->main_pid = pid;
     dbg->running = 1;
+
+    vd_thread_common_init(dbg);
+    int ti = vd_thread_add(dbg, (long long)pid);
+    if (ti >= 0) { dbg->threads[ti].started = 1; dbg->threads[ti].stopped = 1; }
+    dbg->cur_thread = (ti >= 0) ? ti : -1;
+
     vd_wait(dbg);
+
+    unsigned long opts = (unsigned long)(PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXIT);
+    ptrace(PTRACE_SETOPTIONS, pid, NULL, (void *)opts);
+    attach_existing_threads(dbg, pid);
     return VD_OK;
+}
+
+/*
+ * 暂停除 keep 之外仍在运行的线程。进入单步/读寄存器前调用，避免其它线程
+ * 在观察窗口内继续改写内存。最多等待约 500ms，超时则保留其运行状态。
+ */
+static void stop_other_threads(vd_debugger_t *dbg, long long keep)
+{
+    for (int i = 0; i < dbg->thread_count; ++i) {
+        vd_thread_t *t = &dbg->threads[i];
+        if (t->tid == keep || t->stopped) continue;
+        if (kill((pid_t)t->tid, SIGSTOP) < 0) continue;
+
+        int spins = 0;
+        for (;;) {
+            int st;
+            pid_t r = waitpid((pid_t)t->tid, &st, __WALL | WNOHANG);
+            if (r == 0) {
+                if (++spins > 500) break;              /* 约 500ms 后放弃 */
+                struct timespec ts = { 0, 1000000 };   /* 1ms */
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            if (r < 0) break;
+            if (WIFEXITED(st) || WIFSIGNALED(st)) {
+                long long tid = t->tid;
+                vd_thread_remove(dbg, tid);
+                break;
+            }
+            if (!WIFSTOPPED(st)) break;
+            int sg = WSTOPSIG(st);
+            if (sg == SIGSTOP) { t->stopped = 1; t->stop_signal = 0; break; }
+            if (sg == SIGTRAP) {                        /* 其它线程也命中断点：一并停住 */
+                t->stopped = 1;
+                t->stop_signal = SIGTRAP;
+                break;
+            }
+            ptrace(PTRACE_CONT, (pid_t)t->tid, NULL, (void *)(long)sg);
+        }
+    }
 }
 
 int vd_wait(vd_debugger_t *dbg)
@@ -243,21 +343,82 @@ int vd_wait(vd_debugger_t *dbg)
 
     for (;;) {
         int status;
-        pid_t ret;
-        do { ret = waitpid((pid_t)dbg->pid, &status, 0); } while (ret < 0 && errno == EINTR);
-        if (ret < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
+        pid_t tid;
+        /* __WALL: 同时接收子进程与 clone 出的线程 */
+        do { tid = waitpid(-1, &status, __WALL); } while (tid < 0 && errno == EINTR);
+        if (tid < 0) { dbg->running = 0; return VD_ERR_SYSCALL; }
 
+        int ti = vd_thread_find(dbg, (long long)tid);
+
+        /* 线程结束：从表里移除；全部结束才算进程退出 */
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            dbg->running = 0;
-            dbg->stop_signal = 0;
-            return 0;
+            if (ti < 0) continue;
+            vd_thread_remove(dbg, (long long)tid);
+            if (dbg->thread_count == 0) {
+                dbg->running = 0;
+                dbg->stop_signal = 0;
+                return 0;
+            }
+            continue;
         }
         if (!WIFSTOPPED(status)) return VD_ERR_STATE;
 
-        dbg->stop_signal = WSTOPSIG(status);
+        int sig = WSTOPSIG(status);
+
+        /* 新线程首次出现（clone）：入表并放行它的启动 SIGSTOP */
+        if (ti < 0) {
+            ti = vd_thread_add(dbg, (long long)tid);
+            if (ti >= 0) {
+                dbg->threads[ti].started = 1;
+                dbg->threads[ti].stopped = 0;
+            }
+            ptrace(PTRACE_CONT, tid, NULL, NULL);
+            continue;
+        }
+
+        /* ptrace 结构事件：clone / exit，记录后放行，不打扰用户 */
+        if (sig == SIGTRAP) {
+            int ev = (status >> 16) & 0xff;
+            if (ev == PTRACE_EVENT_EXIT) {
+                ptrace(PTRACE_CONT, tid, NULL, NULL);
+                continue;
+            }
+            if (ev == PTRACE_EVENT_CLONE) {
+                unsigned long new_tid = 0;
+                ptrace(PTRACE_GETEVENTMSG, tid, NULL, &new_tid);
+                if (new_tid) vd_thread_add(dbg, (long long)new_tid);
+                ptrace(PTRACE_CONT, tid, NULL, NULL);
+                continue;
+            }
+        }
+
+        /* 新线程的首次启动停止（clone 后的 SIGSTOP/SIGTRAP）：放行，不打扰用户 */
+        if (!dbg->threads[ti].started) {
+            dbg->threads[ti].started = 1;
+            dbg->threads[ti].stopped = 0;
+            ptrace(PTRACE_CONT, tid, NULL, NULL);
+            continue;
+        }
+
+        /* all-stop：先冻结其余线程，再处理本次停止。
+           若顺序反过来，恢复断点原字节的窗口期内其它线程会直接跑过断点。 */
+        stop_other_threads(dbg, (long long)tid);
+
+        /* 普通停止：把焦点切到该线程（谁命中谁成为当前线程） */
+        dbg->pid = (long long)tid;
+        dbg->cur_thread = ti;
+        dbg->threads[ti].stopped = 1;
+        dbg->threads[ti].stop_signal = sig;
+        dbg->stop_signal = sig;
         dbg->catch_hit_signal = 0;
+        vd_frame_reset(dbg);   /* 焦点换了线程，旧栈帧缓存必须失效 */
+
         vd_regs_t regs;
-        if (vd_get_regs(dbg, &regs) == VD_OK) dbg->stop_addr = regs.rip;
+        if (vd_get_regs(dbg, &regs) == VD_OK) {
+            dbg->stop_addr = regs.rip;
+            if (ti >= 0 && ti < dbg->thread_count)
+                dbg->threads[ti].stop_addr = regs.rip;
+        }
 
         /* 信号捕获点：非 SIGTRAP 信号若被显式捕获，停下并记录现场。
            SIGTRAP 由软件断点 / 单步机制专用，不走捕获点路径。 */
@@ -355,6 +516,9 @@ static vd_status_t vd_step_internal(vd_debugger_t *dbg)
     vd_breakpoint_t *bp = vd_bp_common_find_by_addr(dbg, regs.rip);
     if (bp) vd_bp_restore_byte(dbg, bp);
 
+    /* 单步只应观察焦点线程：先让其余线程停住 */
+    stop_other_threads(dbg, dbg->pid);
+
     if (ptrace(PTRACE_SINGLESTEP, (pid_t)dbg->pid, NULL, NULL) < 0)
         return VD_ERR_SYSCALL;
     vd_wait(dbg);
@@ -388,6 +552,7 @@ vd_status_t vd_next(vd_debugger_t *dbg)
         int have = (vd_platform_read_word(dbg, next, &word2) == 0);
         if (have) vd_platform_write_word(dbg, next, (word2 & ~0xffULL) | 0xccULL);
 
+        stop_other_threads(dbg, dbg->pid);
         if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0)
             return VD_ERR_SYSCALL;
         vd_wait(dbg);
@@ -423,6 +588,7 @@ vd_status_t vd_finish(vd_debugger_t *dbg)
     if (vd_platform_read_word(dbg, ret_addr, &word) != 0) return VD_ERR_SYSCALL;
     vd_platform_write_word(dbg, ret_addr, (word & ~0xffULL) | 0xccULL);
 
+    stop_other_threads(dbg, dbg->pid);
     if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0)
         return VD_ERR_SYSCALL;
     vd_wait(dbg);
@@ -444,19 +610,29 @@ vd_status_t vd_continue(vd_debugger_t *dbg)
     if (!dbg || !dbg->running) return VD_ERR_STATE;
     vd_frame_reset(dbg);
 
+    /* 焦点线程若停在断点上，先单步越过它 */
     vd_regs_t regs;
     if (vd_get_regs(dbg, &regs) == VD_OK) {
         vd_breakpoint_t *bp = vd_bp_common_find_by_addr(dbg, regs.rip);
         if (bp) {
             vd_bp_restore_byte(dbg, bp);
+            stop_other_threads(dbg, dbg->pid);
             if (ptrace(PTRACE_SINGLESTEP, (pid_t)dbg->pid, NULL, NULL) < 0)
                 return VD_ERR_SYSCALL;
             vd_wait(dbg);
             vd_bp_insert_byte(dbg, bp);
         }
     }
-    if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0)
-        return VD_ERR_SYSCALL;
+
+    /* 放行所有仍处于停止状态的线程 */
+    for (int i = 0; i < dbg->thread_count; ++i) {
+        vd_thread_t *t = &dbg->threads[i];
+        if (!t->stopped) continue;
+        if (ptrace(PTRACE_CONT, (pid_t)t->tid, NULL, NULL) < 0) continue;
+        t->stopped = 0;
+        t->stop_signal = 0;
+    }
+
     vd_wait(dbg);
     return VD_OK;
 }
@@ -464,10 +640,33 @@ vd_status_t vd_continue(vd_debugger_t *dbg)
 vd_status_t vd_kill(vd_debugger_t *dbg)
 {
     if (!dbg || dbg->pid <= 0) return VD_ERR_INVAL;
-    kill((pid_t)dbg->pid, SIGKILL);
-    if (dbg->running) waitpid((pid_t)dbg->pid, NULL, 0);
+    long long main_pid = (dbg->main_pid > 0) ? dbg->main_pid : dbg->pid;
+
+    /* SIGKILL 作用于整个线程组：一个信号结束所有线程 */
+    kill((pid_t)main_pid, SIGKILL);
+
+    if (dbg->running) {
+        int spins = 0;
+        while (dbg->thread_count > 0 && spins < 2000) {
+            int st;
+            pid_t r = waitpid(-1, &st, __WALL | WNOHANG);
+            if (r > 0) {
+                if (WIFEXITED(st) || WIFSIGNALED(st))
+                    vd_thread_remove(dbg, (long long)r);
+                else if (WIFSTOPPED(st))
+                    ptrace(PTRACE_CONT, r, NULL, (void *)(long)SIGKILL);
+                continue;
+            }
+            if (r < 0 && errno == ECHILD) break;
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+            ++spins;
+        }
+    }
     dbg->running = 0;
     dbg->pid = -1;
+    dbg->main_pid = -1;
+    vd_thread_common_init(dbg);
     vd_frame_reset(dbg);
     return VD_OK;
 }

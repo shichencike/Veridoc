@@ -186,6 +186,78 @@ static void cmd_info_watch(void)
     }
 }
 
+static void cmd_info_threads(void)
+{
+    if (!g_dbg || !vd_is_running(g_dbg)) {
+        printf("程序未运行，没有线程。\n");
+        return;
+    }
+    vd_thread_info_t *ts = NULL;
+    int count = 0;
+    if (vd_list_threads(g_dbg, &ts, &count) != VD_OK || count == 0) {
+        printf("没有线程信息。\n");
+        vd_threads_free(ts, count);
+        return;
+    }
+
+    printf("%-2s %-4s %-8s %-6s %s\n", "", "编号", "TID", "状态", "位置");
+    printf("%-2s %-4s %-8s %-6s %s\n", "", "----", "--------",
+           "------", "--------------------------------");
+    for (int i = 0; i < count; ++i) {
+        const vd_thread_info_t *t = &ts[i];
+        char loc[512];
+        if (!t->stopped)
+            snprintf(loc, sizeof(loc), "(运行中)");
+        else if (t->line > 0) {
+            const char *base = strrchr(t->file, '/');
+            base = base ? base + 1 : t->file;
+            snprintf(loc, sizeof(loc), "%s at %s:%d",
+                     t->func[0] ? t->func : "??", base, t->line);
+        } else if (t->pc)
+            snprintf(loc, sizeof(loc), "0x%llx", t->pc);
+        else
+            snprintf(loc, sizeof(loc), "(无源码信息)");
+
+        printf("%-2s %-4d %-8lld %-6s %s\n",
+               t->current ? "*" : " ", t->number,
+               (long long)t->tid,
+               t->stopped ? "停止" : "运行", loc);
+    }
+    vd_threads_free(ts, count);
+}
+
+static void cmd_thread(const char *arg)
+{
+    if (!arg || !*arg) {
+        int cur = vd_current_thread(g_dbg);
+        if (cur > 0) printf("当前线程: %d（切换用 thread <编号>）\n", cur);
+        else printf("用法: thread <编号>\n");
+        return;
+    }
+    if (!g_dbg || !vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+
+    int n = atoi(arg);
+    if (vd_select_thread(g_dbg, n) == VD_OK) {
+        printf(COLOR_GREEN "✓ " COLOR_RESET "已切换到线程 %d\n", n);
+        char file[512] = {0};
+        int line = 0;
+        vd_regs_t regs;
+        if (vd_get_regs(g_dbg, &regs) == VD_OK) {
+            if (vd_addr_to_line(g_dbg, regs.rip, file, sizeof(file), &line) == VD_OK &&
+                line > 0) {
+                const char *base = strrchr(file, '/');
+                base = base ? base + 1 : file;
+                printf("源码: %s:%d\n", base, line);
+            } else {
+                printf("当前位置: 0x%llx\n", regs.rip);
+            }
+        }
+    } else {
+        print_error("无效的线程编号（或该线程未处于停止状态）");
+    }
+}
+
+
 static void cmd_watch_impl(const char *arg, int type, const char *label)
 {
     if (!arg || !*arg) { printf("用法: %s <表达式>\n", label); return; }
@@ -649,9 +721,11 @@ static void dispatch(char *line)
         else if (strcmp(arg, "locals") == 0) cmd_info_locals();
         else if (strcmp(arg, "watch") == 0) cmd_info_watch();
         else if (strcmp(arg, "catch") == 0) cmd_info_catch();
-        else printf("用法: info <break|locals|watch|catch>\n");
+        else if (strcmp(arg, "threads") == 0) cmd_info_threads();
+        else printf("用法: info <break|locals|watch|catch|threads>\n");
     }
     else if (strcmp(cmd, "delete") == 0) cmd_delete(arg);
+    else if (strcmp(cmd, "thread") == 0 || strcmp(cmd, "th") == 0) cmd_thread(arg);
     else if (strcmp(cmd, "continue") == 0 || strcmp(cmd, "c") == 0) cmd_continue();
     else if (strcmp(cmd, "step") == 0 || strcmp(cmd, "s") == 0) cmd_step();
     else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "n") == 0) cmd_next();

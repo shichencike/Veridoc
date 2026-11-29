@@ -19,6 +19,7 @@ set(VD_COMMON_SOURCES
     src/source.c
     src/main.c
     src/platform/breakpoint_common.c
+    src/platform/thread_common.c
     src/platform/disasm_capstone.c
 )
 

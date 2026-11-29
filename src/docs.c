@@ -78,6 +78,23 @@ static const vd_doc_t g_docs[] = {
         "veridoc> awatch total"
     },
     {
+        "info threads",
+        "列出所有线程",
+        "info threads",
+        "显示每个线程的编号、系统线程 ID、运行/停止状态与当前位置。"
+        "带 * 的是当前焦点线程，其它命令（print / backtrace / step 等）都作用于它。"
+        "多线程下断点命中时，Veridoc 会暂停所有线程（all-stop），命中的线程自动成为焦点。",
+        "veridoc> info threads\nveridoc> thread 2"
+    },
+    {
+        "thread",
+        "切换当前线程",
+        "thread <编号>",
+        "按 info threads 的编号切换焦点线程，切换后 print / backtrace / list 都针对该线程。"
+        "只能切换到处于停止状态的线程。",
+        "veridoc> info threads\nveridoc> thread 2\nveridoc> backtrace"
+    },
+    {
         "info watch",
         "列出所有监视点",
         "info watch",

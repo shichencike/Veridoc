@@ -20,6 +20,21 @@ check() {
     fi
 }
 
+# 统计输出中匹配行数是否达到下限
+check_count() {
+    local name="$1" output="$2" pattern="$3" min="$4"
+    local clean n
+    clean=$(echo "$output" | sed 's/\x1b\[[0-9;]*m//g')
+    n=$(echo "$clean" | grep -c "$pattern" || true)
+    if [ "$n" -ge "$min" ]; then
+        echo "  ✓ $name ($n)"
+        PASS=$((PASS+1))
+    else
+        echo "  ✗ $name (期望 >= $min 行, 实际 $n)"
+        FAIL=$((FAIL+1))
+    fi
+}
+
 echo "编译（CMake）..."
 cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release >/dev/null || exit 1
 cmake --build build-cmake -j4 >/dev/null || exit 1
@@ -301,6 +316,28 @@ check "until 带位置参数" "$OUT" "cond_demo.c:10"
 OUT=$(printf 'tbreak cond_demo.c:8\nrun\ninfo break\ncontinue\ninfo break\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
 check "tbreak 状态显示为一次性" "$OUT" "一次性"
 check "tbreak 命中后自动删除" "$OUT" "当前没有断点"
+
+echo ""
+echo "[测试 26] 多线程：线程表、切换与 all-stop"
+gcc -g -O0 -pthread -o build-cmake/threads-test tests/fixtures/threads_demo.c || exit 1
+
+OUT=$(printf 'break threads_demo.c:16\nrun\ncontinue\ninfo threads\nquit\n' | timeout 30 ./veridoc build-cmake/threads-test 2>&1)
+check "info threads 列出线程表" "$OUT" "编号"
+check "worker 线程位置正确" "$OUT" "worker at threads_demo.c:16"
+check_count "至少两个线程处于停止状态" "$OUT" "停止" 2
+
+OUT=$(printf 'break threads_demo.c:16\nrun\ncontinue\nthread 2\nprint id\nquit\n' | timeout 30 ./veridoc build-cmake/threads-test 2>&1)
+check "thread 切换成功" "$OUT" "已切换到线程 2"
+check "切换后能读该线程局部变量" "$OUT" "id = "
+
+OUT=$(printf 'break threads_demo.c:16\nrun\ncontinue\nprint id\ncontinue\nprint id\ncontinue\nprint id\ncontinue\nprint id\ncontinue\nprint id\ncontinue\nprint id\nquit\n' | timeout 40 ./veridoc build-cmake/threads-test 2>&1)
+check "线程 1 命中并读到 id = 1" "$OUT" "id = 1"
+check "线程 2 命中并读到 id = 2" "$OUT" "id = 2"
+check_count "六次循环累加全部命中（无漏检）" "$OUT" "id = " 6
+
+OUT=$(printf 'break threads_demo.c:16\nrun\ncontinue\nstep\nnext\nwhere\nquit\n' | timeout 30 ./veridoc build-cmake/threads-test 2>&1)
+check "多线程下单步可用" "$OUT" "单步"
+check "多线程下 where 正常" "$OUT" "worker"
 
 echo ""
 echo "================================"

@@ -491,3 +491,66 @@ vd_status_t vd_eval(const vd_debugger_t *dbg, const char *expr, char **out)
 
 void vd_free(void *ptr) { free(ptr); }
 const char *vd_version(void) { return VD_VERSION; }
+
+/* ------------------------------------------------------------------ */
+/* 线程 API                                                            */
+/* ------------------------------------------------------------------ */
+
+vd_status_t vd_list_threads(vd_debugger_t *dbg, vd_thread_info_t **out, int *count)
+{
+    if (!out || !count) return VD_ERR_INVAL;
+    *out = NULL;
+    *count = 0;
+    if (!dbg || dbg->thread_count <= 0) return VD_OK;
+
+    size_t n = (size_t)dbg->thread_count;
+    vd_thread_info_t *arr = vd_xmalloc(sizeof(*arr) * n);
+    memset(arr, 0, sizeof(*arr) * n);
+
+    /* 逐个线程读取现场：临时把 pid 指向目标线程，读完恢复 */
+    long long save_pid = dbg->pid;
+    int save_idx = dbg->cur_thread;
+
+    for (int i = 0; i < dbg->thread_count; ++i) {
+        vd_thread_t *t = &dbg->threads[i];
+        vd_thread_info_t *info = &arr[i];
+        info->number = i + 1;
+        info->tid = (unsigned long long)t->tid;
+        info->current = (i == dbg->cur_thread) ? 1 : 0;
+        info->stopped = t->stopped;
+        if (!t->stopped) continue;          /* 运行中的线程没有可靠的现场 */
+
+        dbg->pid = t->tid;
+        vd_regs_t regs;
+        if (vd_get_regs(dbg, &regs) != VD_OK) continue;
+        info->pc = regs.rip;
+        vd_addr_to_func(dbg, regs.rip, info->func, sizeof(info->func));
+        vd_addr_to_line(dbg, regs.rip, info->file, sizeof(info->file), &info->line);
+    }
+
+    dbg->pid = save_pid;
+    dbg->cur_thread = save_idx;
+
+    *out = arr;
+    *count = dbg->thread_count;
+    return VD_OK;
+}
+
+void vd_threads_free(vd_thread_info_t *threads, int count)
+{
+    (void)count;
+    free(threads);
+}
+
+vd_status_t vd_select_thread(vd_debugger_t *dbg, int number)
+{
+    if (!dbg) return VD_ERR_INVAL;
+    if (!dbg->running) return VD_ERR_STATE;
+    return (vd_thread_select(dbg, number) == 0) ? VD_OK : VD_ERR_INVAL;
+}
+
+int vd_current_thread(const vd_debugger_t *dbg)
+{
+    if (!dbg || dbg->thread_count <= 0) return 0;
+    return dbg->cur_thread + 1;
+}

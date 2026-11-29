@@ -186,12 +186,29 @@ typedef struct {
     long data_align;           /* CIE data_alignment_factor */
 } vd_cfi_t;
 
+/* 被调试进程的一个线程 */
+typedef struct {
+    long long tid;           /* 线程 ID（POSIX: tid / Windows: 线程 ID） */
+    int stopped;             /* 1 = 当前处于停止状态 */
+    int stop_signal;         /* 导致本次停止的信号（0 = 无） */
+    int started;             /* 1 = 已放行过首次启动事件 */
+    unsigned long long stop_addr;  /* 停止时的指令地址 */
+} vd_thread_t;
+
 /* 调试器对象 */
 struct vd_debugger {
     char *path;              /* 可执行文件绝对路径 */
-    long long pid;           /* 进程 ID（Windows 存 DWORD） */
+    long long pid;           /* 当前焦点线程 ID（Windows 存 DWORD） */
+    long long main_pid;      /* 进程主线程 ID（用于 /proc 查询、kill） */
     int running;
     int initialized;
+
+    /* 线程表（公共层管理；posix 顺序即创建顺序） */
+    vd_thread_t *threads;
+    int thread_count;
+    int thread_cap;
+    int cur_thread;          /* 焦点线程在 threads[] 中的索引，-1 = 无 */
+    int all_stop;            /* 1 = 其余线程已因 all-stop 暂停 */
 
     /* 断点（公共层管理） */
     vd_breakpoint_t *bps;
@@ -254,6 +271,15 @@ struct vd_debugger {
     int aux;                 /* POSIX 预留 */
 #endif
 };
+
+/* ---- 线程表公共管理（platform/thread_common.c）---- */
+void vd_thread_common_init(vd_debugger_t *dbg);
+void vd_thread_common_free(vd_debugger_t *dbg);
+int  vd_thread_find(vd_debugger_t *dbg, long long tid);
+int  vd_thread_add(vd_debugger_t *dbg, long long tid);
+int  vd_thread_remove(vd_debugger_t *dbg, long long tid);
+vd_thread_t *vd_thread_current(vd_debugger_t *dbg);
+int  vd_thread_select(vd_debugger_t *dbg, int number);   /* 1 起编号 */
 
 /* ---- 公共层实现（platform/breakpoint_common.c）---- */
 void vd_bp_common_init(vd_debugger_t *dbg);
