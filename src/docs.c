@@ -226,6 +226,15 @@ static const vd_doc_t g_docs[] = {
         "veridoc> x rsp 64\nveridoc> x 0x7ffd1234 32"
     },
     {
+        "list",
+        "查看源码",
+        "list [行号|文件:行号|函数名|+|-]",
+        "列出源码，默认以当前执行位置为中心显示上下各 5 行，当前行用 => 标记。"
+        "带参数时：纯数字定位到当前文件该行；文件:行号定位到指定文件；函数名定位到函数体第一行；"
+        "+ / - 向后 / 向前翻页。需要可读的源文件（编译时用 -g 且源文件仍在原路径）。",
+        "veridoc> list\nveridoc> list 42\nveridoc> list crash_demo.c:16\nveridoc> list crash_here\nveridoc> list +"
+    },
+    {
         "where",
         "查看当前停止位置",
         "where",

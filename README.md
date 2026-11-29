@@ -27,6 +27,7 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **信号捕获（崩溃调试）**：`catch <信号名|编号>` 在被调试进程收到指定信号（如 `SIGSEGV`、`SIGFPE`）时精确停在信号现场，可立即 `backtrace` / `where` / `print` 检查崩溃时的调用栈与变量；POSIX 用 ptrace 信号拦截，Windows 将异常码映射为统一信号编号
 - **PIE / ASLR 支持**：自动计算加载基址（POSIX 读 `/proc/<pid>/maps`，Windows 读 PE 映像基址）
 - **源码级定位**：POSIX 端通过 libdwarf 解析 DWARF 行号表；Windows 端可选解析 PE 内嵌 DWARF（Termux 无 libdwarf 时自动降级）
+- **源码查看**：`list` 直接展示源文件上下文，当前执行行用 `=>` 标记；支持行号、`文件:行号`、函数名定位与 `+` / `-` 翻页，停在哪里就能看到哪里
 - **局部变量求值**：`print <变量>` 通过 DWARF location 表达式精确定位栈上/寄存器中的局部变量与参数，结合 CFI 解释器计算 CFA，按类型（有符号/无符号/浮点/指针）格式化
 - **多帧变量选择**：`frame` / `up` / `down` 选择调用栈中的任意帧，`print` 按当前帧上下文求值，`backtrace` 用 `=>` 标记当前帧
 - **变量查看与写入**：`info locals` 一次列出当前帧全部可见变量，`set <变量> = <值>` 按 DWARF 位置写回进程内存（支持十进制、十六进制与浮点）
@@ -119,6 +120,7 @@ veridoc> run                   # 启动程序，停在入口
 veridoc> continue              # 运行到断点
 veridoc> where                 # 查看当前位置（函数 + 源码行号）
 veridoc> backtrace             # 查看调用栈（=> 标记当前帧）
+veridoc> list                  # 查看当前行前后的源码（=> 标记当前行）
 veridoc> up / down / frame 1   # 切换当前帧
 veridoc> regs                  # 查看寄存器
 veridoc> disasm 24             # 反汇编当前位置 24 字节
@@ -179,6 +181,7 @@ veridoc> quit                  # 退出
 | `down` | | 移动到下层帧 |
 | `regs` | | 寄存器 |
 | `disasm` | | 反汇编 |
+| `list` | `l` | 查看源码（行号/文件:行号/函数名/+/-） |
 | `print` | `p` | 变量 / C 表达式求值 |
 | `x` | | 查看原始内存（hex + ASCII） |
 | `where` | | 当前位置 |
@@ -188,17 +191,17 @@ veridoc> quit                  # 退出
 ## 测试与 CI
 
 ```bash
-./tests/run_tests.sh              # Linux 端到端测试（109 项）
+./tests/run_tests.sh              # Linux 端到端测试（119 项）
 ./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历、条件断点（比较/逻辑/取模/永假跳过）、监视点写触发与删除、`print` C 表达式求值（算术/比较/逻辑/寄存器）、`x` 内存查看、`catch` 信号捕获与崩溃现场回溯（共 109 项）。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历、条件断点（比较/逻辑/取模/永假跳过）、监视点写触发与删除、`print` C 表达式求值（算术/比较/逻辑/寄存器）、`x` 内存查看、`catch` 信号捕获与崩溃现场回溯、`list` 源码查看（共 119 项）。
 
 GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
 
 | Job | 内容 |
 | --- | --- |
-| `linux-full` | 完整依赖构建 + 109 项端到端测试 |
+| `linux-full` | 完整依赖构建 + 119 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
 | `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
@@ -272,6 +275,7 @@ tests/
 | 监视点（DR0-DR3 数据断点） | ✓ (x86) | ✓ (ARM 需适配) | ✓ (x86) |
 | 信号捕获（崩溃现场调试） | ✓ | ✓ | ✓ (异常码映射) |
 | 寄存器 / 内存查看 / 反汇编 | ✓ | ✓ | ✓ |
+| 源码查看（`list`） | ✓ | ✓ | ✓ |
 | C 表达式求值 (`print`) | ✓ | ✓ | ✓ |
 | 符号名解析 | ✓ (ELF) | ✓ (ELF) | ✓ (PE) |
 | 源码行号 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |

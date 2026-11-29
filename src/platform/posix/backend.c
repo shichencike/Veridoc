@@ -138,6 +138,7 @@ void vd_destroy(vd_debugger_t *dbg)
     vd_sym_free(dbg);
     vd_lines_free(dbg);
     vd_vars_free(dbg);
+    free(dbg->list_file);
     free(dbg->path);
     free(dbg);
 }

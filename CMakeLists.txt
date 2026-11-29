@@ -16,6 +16,7 @@ set(VD_COMMON_SOURCES
     src/var_eval.c
     src/docs.c
     src/util.c
+    src/source.c
     src/main.c
     src/platform/breakpoint_common.c
     src/platform/disasm_capstone.c

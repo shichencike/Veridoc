@@ -229,6 +229,10 @@ struct vd_debugger {
     unsigned long long stop_addr;
     int catch_hit_signal;    /* >0 表示本次停止由该信号捕获点触发 */
 
+    /* 源码列表翻页状态（list 命令用） */
+    char *list_file;         /* 上次列出的文件路径 */
+    int list_line;           /* 上次列出的中心行（0 = 尚无） */
+
     /* 当前选中栈帧（0 = 栈顶）；saved_regs 是该帧求值上下文 */
     int cur_frame;
     int frame_regs_valid;
@@ -298,6 +302,13 @@ void vd_lines_free(vd_debugger_t *dbg);
 int  vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel,
                      char *file, size_t file_len, int *line);
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg, const char *file, int line);
+
+/* ---- 源码文件读取（src/source.c，平台无关）---- */
+int  vd_source_total_lines(const char *path);
+int  vd_source_read(const char *path, int first, int last,
+                    char ***out_lines, int *out_count);
+void vd_source_free(char **lines, int count);
+int  vd_source_readable(const char *path);
 /* 函数入口 -> 函数体第一行（跳过 prologue），无调试信息时返回入口本身 */
 unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry);
 

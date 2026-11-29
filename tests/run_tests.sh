@@ -263,6 +263,29 @@ check "删除后捕获点列表为空" "$OUT" "当前没有捕获点"
 OUT=$(printf 'catch 11\ninfo catch\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
 check "catch 支持数字编号" "$OUT" "已捕获信号: SIGSEGV (11)"
 
+echo "[测试 24] 源码查看命令 list"
+OUT=$(printf 'catch SIGSEGV\nrun\ncontinue\nlist\nwhere\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "list 显示文件与行号范围" "$OUT" "crash_demo.c:11-21"
+check "list 标记当前执行行" "$OUT" "=> 16"
+check "list 显示目标行代码" "$OUT" "null_ptr = local"
+
+OUT=$(printf 'catch SIGSEGV\nrun\ncontinue\nlist 5\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "list 行号定位" "$OUT" "crash_demo.c:1-10"
+check "list 行号定位内容正确" "$OUT" "#include <stdio.h>"
+
+OUT=$(printf 'catch SIGSEGV\nrun\ncontinue\nlist crash_here\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "list 函数名定位" "$OUT" "void crash_here(int marker)"
+
+OUT=$(printf 'catch SIGSEGV\nrun\ncontinue\nlist crash_demo.c:22\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "list 文件:行号定位" "$OUT" "int n = 42"
+
+OUT=$(printf 'catch SIGSEGV\nrun\ncontinue\nlist\nlist +\nquit\n' | timeout 20 ./veridoc build-cmake/crash-test 2>&1)
+check "list 向后翻页" "$OUT" "return 0;"
+
+OUT=$(printf 'load build-cmake/crash-test\nlist\nlist nosuchfunc\nquit\n' | timeout 20 ./veridoc 2>&1)
+check "未运行 list 给出提示" "$OUT" "程序未运行"
+check "未知函数 list 报错" "$OUT" "无法定位源码"
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

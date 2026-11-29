@@ -384,6 +384,23 @@ static void cmd_regs(void)
     printf("\n");
 }
 
+static void cmd_list(const char *arg)
+{
+    char *out = NULL;
+    vd_status_t st = vd_list_source(g_dbg, arg, &out);
+    if (st != VD_OK || !out) {
+        if (st == VD_ERR_NOTFOUND)
+            print_error("无法定位源码（文件不可读、无调试信息或行号非法）");
+        else if (st == VD_ERR_STATE)
+            print_error("程序未运行且无上次位置，请先 load/run 或指定 文件:行号");
+        else
+            print_error("list 失败");
+        return;
+    }
+    printf("%s", out);
+    vd_free(out);
+}
+
 static void cmd_disasm(const char *arg)
 {
     unsigned long long addr = 0;
@@ -618,6 +635,7 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "down") == 0) cmd_down(arg);
     else if (strcmp(cmd, "regs") == 0) cmd_regs();
     else if (strcmp(cmd, "disasm") == 0) cmd_disasm(arg);
+    else if (strcmp(cmd, "list") == 0 || strcmp(cmd, "l") == 0) cmd_list(arg);
     else if (strcmp(cmd, "print") == 0 || strcmp(cmd, "p") == 0) cmd_print(arg);
     else if (strcmp(cmd, "x") == 0) cmd_x(arg);
     else if (strcmp(cmd, "set") == 0) cmd_set(arg);
