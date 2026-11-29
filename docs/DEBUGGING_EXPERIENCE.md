@@ -60,9 +60,49 @@ C++ 的 Itanium ABI 数据模型（mangled 名、specification DIE、prologue）
 3. **类型编码精确**：指针显示为 `0x…`，`int` 显示为有符号数，与 DWARF `DW_AT_encoding` 一致。
 4. **set 在真实工程中可用**：按 location 表达式写回被调试进程内存，读回验证通过。
 
+## 第三轮：结构体/类成员展开
+
+### 被调试程序
+
+`tests/fixtures/struct_demo.c`（嵌套结构体 `Line{Point a; Point b; double length}`）与
+`tests/fixtures/ptr_demo.c`（栈上指针 `pp->x`）；C++ 复用 `Box::get() const` 验证 `this->value_`。
+均以 `gcc/g++ -g -O0` 编译。
+
+### 实测结果
+
+| 场景 | 结果 |
+|---|---|
+| `print p` | `{x = 3, y = 7}` 聚合摘要，字段名与 gdb 一致 |
+| `print p.x` / `p.y` | `3` / `7` |
+| `print line` | `{a = {x = 1, y = 2}, b = {x = 4, y = 6}, length = 5}` |
+| `print line.a.y` / `line.b.x` | `2` / `4`，嵌套偏移累加正确 |
+| `print line.length` | `5`，按 `DW_ATE_float` 格式化 |
+| `print pp->x` | `3`，栈上指针先解引用再取成员 |
+| `print this->value_` | `4`，C++ 指针类型经 `DW_AT_type` 取指向的聚合类型 |
+| `set line.b.x = 99` / `set pp->x = 42` / `set this->value_ = 9` | 写入后读回一致 |
+
+> 说明：结构体初始化由多条指令完成，须停在初始化完成后的行号断点（如 `struct_demo.c:18`）
+> 才能读到完整值；停在初始化语句中间会看到部分初始化的值，与 gdb 行为一致。
+
+### 与 gdb 的对照
+
+单行成员函数（如 `double get() const { return value_; }`）暴露了一个缺陷：入口与函数体首条
+指令同行号，原 `vd_prologue_end()` 找不到“不同行”条目，无法跳过 prologue；此时 `this` 的
+`DW_OP_fbreg: -24` 依赖尚未建立的 CFA，`this` 读到错误栈地址，`this->value_` 是垃圾值。
+gdb 在断点命中后实际上停在 prologue 之后的首条指令（0x1222）。修复方式是回退取入口后第一个
+行号条目（编译器正好为 prologue 结束后的指令生成该条目），POSIX 与 Windows PE 两端同步。
+修复后 `this->value_ = 4`，与 gdb 完全一致。
+
+### 结论
+
+DWARF 聚合类型（structure/class/union）的成员、继承基类偏移、`DW_OP_plus_uconst` 成员偏移
+都能在纯 C 层解码为类型树；`->` 通过指针类型的 `DW_AT_type` 关联到指向类型即可统一求值，
+无需引入 C++ 运行时。
+
 ## 已知边界（实测）
 
-- 复合类型（C++ STL 容器、结构体）目前按字节/地址显示，不展开成员； DWARF 复杂 location
+- 复合类型已支持 C/C++ 结构体/类/联合体的成员展开（嵌套路径、`ptr->field`、`this->field` 与
+  聚合摘要），但 C++ STL 容器（如 `std::vector`）元素仍需专门解析；DWARF 复杂 location
   操作码（如 `DW_OP_piece`、`DW_OP_bit_piece`）尚未覆盖。
 - 位于寄存器中的变量不支持 `set`（返回"暂不支持"），需要编译器把变量 spill 到栈。
 - MSVC 的 PDB 调试信息不支持；Windows 走 PE 内嵌 DWARF（MinGW `-g`）。

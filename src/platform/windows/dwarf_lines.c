@@ -127,12 +127,15 @@ unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry)
     while (i < dbg->line_count && dbg->lines[i].addr < entry) ++i;
     if (i >= dbg->line_count) return entry;
     int start_line = dbg->lines[i].line;
+    unsigned long same_line_fallback = 0;
     for (int j = i + 1; j < dbg->line_count; ++j) {
         unsigned long a = dbg->lines[j].addr;
         if (a <= entry || a - entry > 128) continue;
         if (dbg->lines[j].line != start_line) return a;
+        if (!same_line_fallback) same_line_fallback = a;
     }
-    return entry;
+    /* 单行函数退而取入口后的第一个行号条目，与 POSIX 端行为一致 */
+    return same_line_fallback;
 }
 
 #endif /* VD_WINDOWS_WITH_DWARF */

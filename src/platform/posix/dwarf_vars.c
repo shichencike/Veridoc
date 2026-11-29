@@ -212,13 +212,108 @@ static vd_loc_op_t *decode_loclist(Dwarf_Locdesc **ll, Dwarf_Signed n, int *coun
     return ops;
 }
 
-/* ---------- 类型解析：解除 typedef/const/volatile 后取编码与字节数 ---------- */
+/* 释放聚合类型描述（递归释放嵌套类型），供公共层复用 */
+void vd_type_free(vd_type_desc_t *t)
+{
+    if (!t) return;
+    for (int i = 0; i < t->member_count; ++i) {
+        vd_member_desc_t *m = &t->members[i];
+        free(m->name);
+        free(m->type_ops);
+        vd_type_free(m->nested);
+    }
+    free(t->members);
+    free(t->name);
+    free(t);
+}
+
+/* 读取 DW_AT_data_member_location：udata 常量或 exprloc(DW_OP_plus_uconst) */
+static unsigned long member_offset(Dwarf_Attribute attr)
+{
+    if (!attr) return 0;
+    Dwarf_Error err = 0;
+    Dwarf_Unsigned v = 0;
+    if (dwarf_formudata(attr, &v, &err) == DW_DLV_OK) return (unsigned long)v;
+
+    Dwarf_Block *blk = 0;
+    if (dwarf_formblock(attr, &blk, &err) == DW_DLV_OK && blk && blk->bl_len >= 2) {
+        const unsigned char *p = blk->bl_data;
+        size_t len = blk->bl_len;
+        if (p[0] == DW_OP_plus_uconst) {
+            size_t i = 1;
+            unsigned long long u = 0;
+            int shift = 0;
+            while (i < len && shift < 64) {
+                unsigned char b = p[i++];
+                u |= (unsigned long long)(b & 0x7f) << shift;
+                if (!(b & 0x80)) break;
+                shift += 7;
+            }
+            return (unsigned long)u;
+        }
+    }
+    return 0;
+}
+
 static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
-                         int *encoding, unsigned long *byte_size)
+                         int *encoding, unsigned long *byte_size,
+                         vd_type_desc_t **out_type, int depth);
+
+/* 加载结构体/类成员（含继承基类成员，偏移累加） */
+static void load_members(Dwarf_Debug dw, Dwarf_Die die, vd_type_desc_t *td,
+                         unsigned long base, int depth)
+{
+    if (!td || depth > 4) return;
+    Dwarf_Error err = 0;
+    Dwarf_Die child = 0;
+    if (dwarf_child(die, &child, &err) != DW_DLV_OK) return;
+
+    do {
+        Dwarf_Half tag = 0;
+        if (dwarf_tag(child, &tag, &err) != DW_DLV_OK) goto next_sibling;
+        if (tag != DW_TAG_member && tag != DW_TAG_inheritance) goto next_sibling;
+
+        vd_member_desc_t m;
+        memset(&m, 0, sizeof(m));
+        m.encoding = -1;
+
+        Dwarf_Attribute off_attr = 0;
+        if (dwarf_attr(child, DW_AT_data_member_location, &off_attr, &err) == DW_DLV_OK)
+            m.offset = base + member_offset(off_attr);
+
+        if (tag == DW_TAG_member) {
+            Dwarf_Attribute na = 0;
+            if (dwarf_attr(child, DW_AT_name, &na, &err) == DW_DLV_OK) {
+                char *name = NULL;
+                dwarf_formstring(na, &name, &err);
+                if (name) m.name = vd_xstrdup(name);
+            }
+            if (!m.name) goto next_sibling;   /* 匿名成员/位域暂跳过 */
+        }
+
+        Dwarf_Attribute ta = 0;
+        if (dwarf_attr(child, DW_AT_type, &ta, &err) == DW_DLV_OK)
+            resolve_type(dw, ta, &m.encoding, &m.byte_size, &m.nested, depth + 1);
+
+        td->members = vd_xrealloc(td->members,
+                                  sizeof(vd_member_desc_t) * (td->member_count + 1));
+        td->members[td->member_count++] = m;
+        goto next_sibling;
+
+next_sibling:
+        ;
+    } while (dwarf_siblingof(dw, child, &child, &err) == DW_DLV_OK);
+}
+
+/* ---------- 类型解析：解除 typedef/const/volatile，取编码、大小与成员 ---------- */
+static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
+                         int *encoding, unsigned long *byte_size,
+                         vd_type_desc_t **out_type, int depth)
 {
     Dwarf_Error err = 0;
     *encoding = -1;
     *byte_size = 0;
+    if (out_type) *out_type = NULL;
     if (!attr) return;
 
     Dwarf_Off off = 0;
@@ -227,7 +322,7 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
     Dwarf_Die die = 0;
     if (dwarf_offdie(dw, off, &die, &err) != DW_DLV_OK) return;
 
-    for (int depth = 0; depth < 16 && die; ++depth) {
+    for (int d = 0; d < 16 && die; ++d) {
         Dwarf_Half tag = 0;
         if (dwarf_tag(die, &tag, &err) != DW_DLV_OK) break;
 
@@ -250,6 +345,17 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                 if (dwarf_formudata(a, &v, &err) == DW_DLV_OK) *byte_size = (unsigned long)v;
             }
             if (!*byte_size) *byte_size = 8;
+            /* 记录指向的聚合类型，使 ptr->field / this->field 可求值 */
+            if (out_type) {
+                Dwarf_Attribute ta = 0;
+                if (dwarf_attr(die, DW_AT_type, &ta, &err) == DW_DLV_OK) {
+                    int e2 = -1;
+                    unsigned long b2 = 0;
+                    vd_type_desc_t *t2 = NULL;
+                    resolve_type(dw, ta, &e2, &b2, &t2, depth + 1);
+                    if (t2) *out_type = t2;
+                }
+            }
             break;
         } else if (tag == DW_TAG_typedef || tag == DW_TAG_const_type ||
                    tag == DW_TAG_volatile_type || tag == DW_TAG_restrict_type ||
@@ -265,8 +371,28 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
                 }
             }
             break;
+        } else if ((tag == DW_TAG_structure_type || tag == DW_TAG_class_type ||
+                    tag == DW_TAG_union_type) && out_type && depth < 4) {
+            /* 聚合类型：取总大小并加载成员 */
+            Dwarf_Attribute a = 0;
+            if (dwarf_attr(die, DW_AT_byte_size, &a, &err) == DW_DLV_OK) {
+                Dwarf_Unsigned v = 0;
+                if (dwarf_formudata(a, &v, &err) == DW_DLV_OK) *byte_size = (unsigned long)v;
+            }
+            vd_type_desc_t *td = vd_xmalloc(sizeof(*td));
+            memset(td, 0, sizeof(*td));
+            Dwarf_Attribute na = 0;
+            if (dwarf_attr(die, DW_AT_name, &na, &err) == DW_DLV_OK) {
+                char *name = NULL;
+                dwarf_formstring(na, &name, &err);
+                if (name) td->name = vd_xstrdup(name);
+            }
+            load_members(dw, die, td, 0, depth);
+            *out_type = td;
+            *encoding = -1;   /* 标记聚合类型 */
+            break;
         } else {
-            /* 枚举/结构/数组等：尽力取大小 */
+            /* 枚举/数组等：尽力取大小 */
             Dwarf_Attribute a = 0;
             if (dwarf_attr(die, DW_AT_byte_size, &a, &err) == DW_DLV_OK) {
                 Dwarf_Unsigned v = 0;
@@ -307,7 +433,8 @@ static void collect_vars(Dwarf_Debug dw, Dwarf_Die parent, var_vec_t *vec,
             /* 类型 */
             Dwarf_Attribute type_attr = 0;
             if (dwarf_attr(child, DW_AT_type, &type_attr, &err) == DW_DLV_OK)
-                resolve_type(dw, type_attr, &var.encoding, &var.byte_size);
+                resolve_type(dw, type_attr, &var.encoding, &var.byte_size,
+                             &var.type, 0);
             if (!var.byte_size) var.byte_size = 8;
 
             /* location：优先 exprloc(block)，否则 loclist */
@@ -334,6 +461,7 @@ static void collect_vars(Dwarf_Debug dw, Dwarf_Die parent, var_vec_t *vec,
             else {
                 free(var.name);
                 free(var.ops);
+                vd_type_free(var.type);
             }
         } else if (tag == DW_TAG_lexical_block) {
             Dwarf_Addr raw_lo = 0;
@@ -544,6 +672,7 @@ void vd_vars_free(vd_debugger_t *dbg)
         for (int j = 0; j < f->var_count; ++j) {
             free(f->vars[j].name);
             free(f->vars[j].ops);
+            vd_type_free(f->vars[j].type);
         }
         free(f->vars);
     }

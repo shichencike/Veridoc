@@ -121,12 +121,17 @@ unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry)
     if (i >= dbg->line_count) return entry;
 
     int start_line = dbg->lines[i].line;
+    unsigned long same_line_fallback = 0;
     for (int j = i + 1; j < dbg->line_count; ++j) {
         unsigned long a = dbg->lines[j].addr;
         if (a <= entry || a - entry > 128) continue;  /* 只跳过短 prologue */
         if (dbg->lines[j].line != start_line) return a;
+        if (!same_line_fallback) same_line_fallback = a;
     }
-    return entry;
+    /* 单行函数（常见于一行的 C++ 成员函数）：入口与其后第一条指令同行号，
+     * 找不到“不同行”条目。编译器仍会为 prologue 结束后的首条指令生成行号条目，
+     * 退而取它即可正确建立帧（gdb 断点同样落在此处）。 */
+    return same_line_fallback;
 }
 
 unsigned long vd_addr_by_line(const vd_debugger_t *dbg,

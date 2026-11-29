@@ -108,6 +108,36 @@ else
 fi
 
 echo ""
+echo "[测试 11] 结构体/嵌套成员展开与聚合摘要"
+gcc -g -O0 -o build-cmake/struct-test tests/fixtures/struct_demo.c || exit 1
+OUT=$(printf 'break struct_demo.c:18\nrun\ncontinue\nprint p\nprint p.x\nprint line\nprint line.a.y\nprint line.b.x\nprint line.length\nset line.b.x = 99\nprint line.b.x\nquit\n' | timeout 20 ./veridoc build-cmake/struct-test 2>&1)
+check "聚合摘要（结构体）" "$OUT" "p = {x = 3, y = 7}"
+check "标量成员读取" "$OUT" "p.x = 3"
+check "嵌套聚合摘要" "$OUT" "line = {a = {x = 1"
+check "嵌套路径成员" "$OUT" "line.a.y = 2"
+check "二级成员读取" "$OUT" "line.b.x = 4"
+check "浮点成员读取" "$OUT" "line.length = 5"
+check "成员写入并读回" "$OUT" "line.b.x = 99"
+
+echo ""
+echo "[测试 12] 指针成员访问（ptr->field）"
+gcc -g -O0 -o build-cmake/ptr-test tests/fixtures/ptr_demo.c || exit 1
+OUT=$(printf 'break use_ptr\nrun\ncontinue\nprint pp->x\nprint pp->y\nset pp->x = 42\nprint pp->x\nquit\n' | timeout 20 ./veridoc build-cmake/ptr-test 2>&1)
+check "指针成员读取 x" "$OUT" "pp->x = 3"
+check "指针成员读取 y" "$OUT" "pp->y = 7"
+check "指针成员写入并读回" "$OUT" "pp->x = 42"
+
+echo ""
+echo "[测试 13] C++ this 指针成员访问"
+if command -v g++ >/dev/null 2>&1; then
+    OUT=$(printf 'break Box::get() const\nrun\ncontinue\nprint this->value_\nset this->value_ = 9\nprint this->value_\nquit\n' | timeout 20 ./veridoc build-cmake/cpp-demo 2>&1)
+    check "this 成员读取" "$OUT" "this->value_ = 4"
+    check "this 成员写入并读回" "$OUT" "this->value_ = 9"
+else
+    echo "  跳过（未安装 g++）"
+fi
+
+echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
 echo "================================"

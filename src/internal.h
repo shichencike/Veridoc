@@ -104,6 +104,24 @@ typedef struct {
     long long num;       /* 操作数（fbreg/breg 偏移或常量，已解码为有符号） */
 } vd_loc_op_t;
 
+/* 结构体/类成员描述 */
+typedef struct {
+    char *name;                    /* 成员名（继承基类为 NULL） */
+    unsigned long offset;          /* 相对聚合对象起始的字节偏移 */
+    int encoding;                  /* DW_ATE_*；-1 表示嵌套聚合 */
+    unsigned long byte_size;
+    vd_loc_op_t *type_ops;         /* 预留：成员自身 location（bitfield 等） */
+    int type_op_count;
+    struct vd_type_desc *nested;   /* 嵌套类型（结构体/类），否则 NULL */
+} vd_member_desc_t;
+
+/* 聚合类型描述（结构体/类） */
+typedef struct vd_type_desc {
+    char *name;
+    vd_member_desc_t *members;
+    int member_count;
+} vd_type_desc_t;
+
 /* 变量描述 */
 typedef struct {
     char *name;
@@ -111,6 +129,7 @@ typedef struct {
     int op_count;
     int encoding;        /* DW_ATE_* */
     unsigned long byte_size;
+    vd_type_desc_t *type;  /* 非 NULL 表示为结构体/类，可展开成员 */
     int is_param;
     unsigned long scope_low, scope_high;  /* 作用域相对地址范围（含） */
 } vd_var_desc_t;
@@ -216,6 +235,7 @@ unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry);
 /* ---- DWARF 变量描述后端（ELF / PE 内嵌 DWARF，共用 libdwarf）---- */
 int  vd_vars_load(vd_debugger_t *dbg);
 void vd_vars_free(vd_debugger_t *dbg);
+void vd_type_free(vd_type_desc_t *t);   /* 释放聚合类型描述（公共层复用） */
 
 /* DWARF 地址归一化基址：ELF=0，PE=ImageBase */
 unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg);

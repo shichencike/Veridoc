@@ -27,6 +27,7 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **局部变量求值**：`print <变量>` 通过 DWARF location 表达式精确定位栈上/寄存器中的局部变量与参数，结合 CFI 解释器计算 CFA，按类型（有符号/无符号/浮点/指针）格式化
 - **多帧变量选择**：`frame` / `up` / `down` 选择调用栈中的任意帧，`print` 按当前帧上下文求值，`backtrace` 用 `=>` 标记当前帧
 - **变量查看与写入**：`info locals` 一次列出当前帧全部可见变量，`set <变量> = <值>` 按 DWARF 位置写回进程内存（支持十进制、十六进制与浮点）
+- **复合类型展开**：结构体/类变量显示为聚合摘要 `{x = 3, y = 7}`，支持 `obj.field`、`obj.sub.field`、`ptr->field` 与 `this->field` 路径读写；继承基类偏移按 DWARF 累加
 - **调用栈回溯**：基于帧指针链，显示层级、地址、函数名与源码位置
 - **统一反汇编**：基于 Capstone，三平台一致，逐条指令带地址输出
 - **精确文档**：`help <命令>` 给出用法、说明与示例，与实际实现逐一对应
@@ -113,8 +114,12 @@ veridoc> disasm 24             # 反汇编当前位置 24 字节
 veridoc> step / next / finish  # 单步进入 / 跳过 / 运行到返回
 veridoc> print rax             # 求值寄存器
 veridoc> print n               # 求值局部变量（需 -g 编译）
+veridoc> print p               # 结构体显示聚合摘要 {x = 3, y = 7}
+veridoc> print line.a.y        # 嵌套成员路径
+veridoc> print this->value_    # C++ 成员函数的 this->field
 veridoc> info locals           # 列出当前帧全部局部变量
 veridoc> set n = 10            # 修改局部变量（支持十六进制/浮点）
+veridoc> set p.x = 42          # 修改成员（也支持 ptr->field / this->field）
 veridoc> info break            # 查看断点列表
 veridoc> delete 1              # 删除 1 号断点
 veridoc> help break            # 查看 break 命令的精确文档
@@ -150,17 +155,17 @@ veridoc> quit                  # 退出
 ## 测试与 CI
 
 ```bash
-./tests/run_tests.sh              # Linux 端到端测试（34 项）
+./tests/run_tests.sh              # Linux 端到端测试（46 项）
 ./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数调试（共 34 项）。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写（共 46 项）。
 
 GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
 
 | Job | 内容 |
 | --- | --- |
-| `linux-full` | 完整依赖构建 + 34 项端到端测试 |
+| `linux-full` | 完整依赖构建 + 46 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
 | `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
@@ -170,7 +175,7 @@ GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线�
 
 推送 `v*` 标签时，`release.yml` 会自动构建 Linux / Windows 二进制并创建 GitHub Release。
 
-实战调试记录（C++ 与真实开源项目 Lua 5.4，含与 gdb 的对照）：[docs/DEBUGGING_EXPERIENCE.md](docs/DEBUGGING_EXPERIENCE.md)
+实战调试记录（C++、真实开源项目 Lua 5.4、结构体/类成员展开，含与 gdb 的对照）：[docs/DEBUGGING_EXPERIENCE.md](docs/DEBUGGING_EXPERIENCE.md)
 
 ## 作为库使用
 
@@ -208,7 +213,7 @@ src/
     │   ├── backend.c       ptrace 进程控制、寄存器、内存
     │   ├── elf_info.c      ELF 符号解析
     │   ├── dwarf_info.c    DWARF 行号解析
-    │   ├── dwarf_vars.c    ELF/PE 共用的 DWARF 变量/CFI 信息解码
+    │   ├── dwarf_vars.c    ELF/PE 共用的 DWARF 变量/聚合类型/CFI 信息解码
     │   ├── dwarf_stub.c    无 DWARF 降级桩
     │   └── pie.c           PIE 加载基址
     └── windows/            Windows 后端
@@ -234,6 +239,7 @@ tests/
 | 符号名解析 | ✓ (ELF) | ✓ (ELF) | ✓ (PE) |
 | 源码行号 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
 | 局部变量求值 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
+| 复合类型成员展开 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
 | 命令行补全 | ✓ (readline) | ✓ | ✗ (fgets) |
 
 > Windows 的源码行号与局部变量求值需在 MSYS2/MinGW 安装 libdwarf 并用 `-DVD_WINDOWS_DWARF=ON` 构建；MinGW 编译时加 `-g` 即可把 DWARF 段嵌入 PE。MSVC 的 PDB 调试信息暂不支持。地址统一按 64 位处理，兼容 Windows LLP64。
