@@ -216,6 +216,21 @@ check "被调试程序正常输出" "$OUT" "15"
 OUT=$(printf 'break sum_upto if n == 5\nrun\ncontinue\nprint n\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
 check "函数入口条件断点" "$OUT" "n = 5"
 
+echo "[测试 20] 监视点（数据断点）写触发与删除"
+gcc -g -O0 -o build-cmake/watch-test tests/fixtures/watch_demo.c || exit 1
+OUT=$(printf 'break watch_demo.c:6\nrun\ncontinue\nwatch x\ncontinue\nprint x\nprint y\ninfo watch\ndelete watch 1\ninfo watch\nquit\n' | timeout 20 ./veridoc build-cmake/watch-test 2>&1)
+check "写监视点设置" "$OUT" "写监视点已设置"
+check "监视点命中后停下" "$OUT" "已停止"
+check "命中时被监视变量已更新" "$OUT" "x = 42"
+check "未监视变量保持原值" "$OUT" "y = 2"
+check "监视点列表含调试寄存器" "$OUT" "DR0"
+check "删除监视点" "$OUT" "监视点已删除"
+check "删除后列表为空" "$OUT" "当前没有监视点"
+
+OUT=$(printf 'break watch_demo.c:6\nrun\ncontinue\nawatch x\ninfo watch\nquit\n' | timeout 20 ./veridoc build-cmake/watch-test 2>&1)
+check "读写监视点设置" "$OUT" "读写监视点已设置"
+check "监视点类型显示为读写" "$OUT" "读写"
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

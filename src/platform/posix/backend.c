@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <stddef.h>
 #include <sys/ptrace.h>
 #include <sys/types.h>
 #include <sys/user.h>
@@ -40,6 +41,75 @@ int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long long addr,
 }
 
 /* ------------------------------------------------------------------ */
+/* 硬件监视点：x86 调试寄存器 DR0-DR3 / DR6 / DR7                       */
+/* ------------------------------------------------------------------ */
+
+static int poke_ureg(pid_t pid, size_t off, unsigned long long val)
+{
+    return ptrace(PTRACE_POKEUSER, pid, (void *)off, (void *)val) < 0 ? -1 : 0;
+}
+
+static unsigned long long peek_ureg(pid_t pid, size_t off)
+{
+    errno = 0;
+    long v = ptrace(PTRACE_PEEKUSER, pid, (void *)off, NULL);
+    if (v == -1 && errno) return 0;
+    return (unsigned long long)(unsigned long)v;
+}
+
+int vd_platform_set_debug_reg(const vd_debugger_t *dbg, int dr,
+                              unsigned long long addr, unsigned long size, int type)
+{
+    if (!dbg || dr < 0 || dr > 3 || dbg->pid <= 0) return -1;
+    pid_t pid = (pid_t)dbg->pid;
+
+    /* R/W: 01 = 写断点, 11 = 读写（x86 无纯读断点）
+     * LEN: 00=1B, 01=2B, 11=4B, 10=8B */
+    int rw = (type == 0) ? 1 : 3;
+    int len = (size == 2) ? 1 : (size == 8) ? 2 : (size == 4) ? 3 : 0;
+
+    unsigned long long dr6 = peek_ureg(pid, offsetof(struct user, u_debugreg[6]));
+    poke_ureg(pid, offsetof(struct user, u_debugreg[6]), dr6 & ~0xfULL);
+
+    unsigned long long dr7 = peek_ureg(pid, offsetof(struct user, u_debugreg[7]));
+    dr7 &= ~(3ULL << (16 + 2 * dr));
+    dr7 &= ~(3ULL << (18 + 2 * dr));
+    dr7 |= ((unsigned long long)rw << (16 + 2 * dr)) |
+           ((unsigned long long)len << (18 + 2 * dr));
+    dr7 &= ~(1ULL << (2 * dr));       /* Ln: 本地启用 */
+    dr7 &= ~(1ULL << (2 * dr + 1));   /* Gn: 全局禁用 */
+    dr7 |= 1ULL << (2 * dr);
+
+    if (poke_ureg(pid, offsetof(struct user, u_debugreg[dr]), addr) != 0) return -1;
+    return poke_ureg(pid, offsetof(struct user, u_debugreg[7]), dr7);
+}
+
+int vd_platform_clear_debug_reg(const vd_debugger_t *dbg, int dr)
+{
+    if (!dbg || dr < 0 || dr > 3 || dbg->pid <= 0) return -1;
+    pid_t pid = (pid_t)dbg->pid;
+
+    unsigned long long dr7 = peek_ureg(pid, offsetof(struct user, u_debugreg[7]));
+    dr7 &= ~(3ULL << (16 + 2 * dr));
+    dr7 &= ~(3ULL << (18 + 2 * dr));
+    dr7 &= ~(1ULL << (2 * dr));
+    dr7 &= ~(1ULL << (2 * dr + 1));
+    poke_ureg(pid, offsetof(struct user, u_debugreg[7]), dr7);
+    return poke_ureg(pid, offsetof(struct user, u_debugreg[dr]), 0);
+}
+
+int vd_platform_debug_hit_mask(const vd_debugger_t *dbg)
+{
+    if (!dbg || dbg->pid <= 0) return 0;
+    pid_t pid = (pid_t)dbg->pid;
+    size_t off = offsetof(struct user, u_debugreg[6]);
+    unsigned long long dr6 = peek_ureg(pid, off);
+    int mask = (int)(dr6 & 0xf);
+    if (mask) poke_ureg(pid, off, dr6 & ~0xfULL);
+    return mask;
+}
+
+/* ------------------------------------------------------------------ */
 /* 生命周期                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -49,6 +119,7 @@ vd_debugger_t *vd_create(void)
     memset(dbg, 0, sizeof(*dbg));
     dbg->pid = -1;
     vd_bp_common_init(dbg);
+    vd_watch_common_init(dbg);
     return dbg;
 }
 
@@ -60,6 +131,7 @@ void vd_destroy(vd_debugger_t *dbg)
     for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
     free(dbg->args);
 
+    vd_watch_clear_all(dbg);
     vd_bp_common_free(dbg);
     vd_sym_free(dbg);
     vd_lines_free(dbg);
@@ -182,6 +254,21 @@ int vd_wait(vd_debugger_t *dbg)
         dbg->stop_signal = WSTOPSIG(status);
         vd_regs_t regs;
         if (vd_get_regs(dbg, &regs) == VD_OK) dbg->stop_addr = regs.rip;
+
+        /* 数据断点命中：DR6 的 B0-B3 标记对应调试寄存器 */
+        if (dbg->stop_signal == SIGTRAP) {
+            int mask = vd_platform_debug_hit_mask(dbg);
+            if (mask) {
+                for (int d = 0; d < 4; ++d) {
+                    if (mask & (1 << d)) {
+                        vd_watchpoint_t *w = vd_watch_common_find_by_dr(dbg, d);
+                        if (w) ++w->hit_count;
+                    }
+                }
+                vd_frame_reset(dbg);
+                return dbg->stop_signal;
+            }
+        }
 
         vd_breakpoint_t *bp = vd_bp_common_find_by_addr(dbg, dbg->stop_addr - 1);
         if (!bp || dbg->stop_signal != SIGTRAP) return dbg->stop_signal;

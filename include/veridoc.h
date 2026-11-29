@@ -46,6 +46,19 @@ typedef struct vd_breakpoint {
 } vd_breakpoint_t;
 
 /* ------------------------------------------------------------------ */
+/* 监视点（数据断点，基于 x86 调试寄存器 DR0-DR3）                      */
+/* ------------------------------------------------------------------ */
+typedef struct vd_watchpoint {
+    unsigned long long addr; /* 被监视的运行时地址（64 位） */
+    unsigned long size;      /* 监视宽度：1 / 2 / 4 / 8 字节 */
+    int type;                /* 0 = 写, 1 = 读, 2 = 读写 */
+    int enabled;
+    int hit_count;
+    char *expr;              /* 用户给出的表达式 */
+    int dr;                  /* 占用的调试寄存器编号 0-3，-1 = 未分配 */
+} vd_watchpoint_t;
+
+/* ------------------------------------------------------------------ */
 /* 栈帧                                                                */
 /* ------------------------------------------------------------------ */
 typedef struct vd_frame {
@@ -123,6 +136,15 @@ vd_status_t vd_break(vd_debugger_t *dbg, const char *location);
 /** 设置条件断点：仅当 condition 在当前帧求值为真时才停下。 */
 vd_status_t vd_break_cond(vd_debugger_t *dbg, const char *location,
                           const char *condition);
+
+/** 设置监视点（数据断点）。type: 0 = 写, 1 = 读, 2 = 读写。 */
+vd_status_t vd_watch(vd_debugger_t *dbg, const char *expr, int type);
+
+/** 按编号删除监视点（编号从 1 开始）。 */
+vd_status_t vd_delete_watchpoint(vd_debugger_t *dbg, int number);
+
+/** 获取监视点数组与数量（由调试器管理，调用者不要释放）。 */
+const vd_watchpoint_t *vd_watchpoints(const vd_debugger_t *dbg, int *count);
 
 /** 按编号删除断点（编号从 1 开始）。 */
 vd_status_t vd_delete_breakpoint(vd_debugger_t *dbg, int number);

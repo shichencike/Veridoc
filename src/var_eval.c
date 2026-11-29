@@ -1067,6 +1067,57 @@ int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result)
     return 0;
 }
 
+/* 求表达式的运行时地址与字节大小（供监视点使用）。
+ * 支持与 print 相同的路径语法：n、p.x、ptr->f、arr[i]、v[i] 等。
+ * 位于寄存器中的变量没有稳定内存地址，返回 -1。 */
+int vd_eval_expr_addr(vd_debugger_t *dbg, const char *expr,
+                      unsigned long long *out_addr, unsigned long *out_size)
+{
+    if (!dbg || !expr || !out_addr || !out_size) return -1;
+    *out_addr = 0;
+    *out_size = 0;
+
+    vd_regs_t regs;
+    unsigned long rel_pc = 0;
+    vd_func_desc_t *f = NULL;
+    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return -1;
+
+    char base[256];
+    int arrow = 0;
+    const char *path = split_path(expr, base, sizeof(base), &arrow);
+    vd_var_desc_t *v = find_var(f, base, rel_pc);
+    if (!v) return -1;
+
+    eval_result_t res;
+    if (eval_expr(dbg, &regs, v, rel_pc, &res) != 0 || !res.has_result) return -1;
+    if (res.is_value) return -1;   /* 寄存器中的变量不可监视 */
+
+    vd_path_t pr;
+    unsigned long long obj_addr = res.value;
+
+    if (arrow) {
+        if (!path || !*path || !v->type) return -1;
+        obj_addr = read_int(dbg, res.value, sizeof(void *), 0);
+        vd_type_desc_t *base_type = v->type;
+        if (base_type->is_pointer && base_type->elem_type)
+            base_type = base_type->elem_type;
+        if (resolve_member_path_by_type(base_type, path, &pr) != 0) return -1;
+    } else {
+        obj_addr = res.value;
+        if (path && path[0] == '[' && v->type && v->type->is_pointer)
+            obj_addr = read_int(dbg, obj_addr, v->byte_size, 0);
+        if (path && path[0] == '[' && v->type && v->type->is_stl_vector)
+            obj_addr = read_int(dbg, obj_addr + v->type->stl_begin_off, sizeof(void *), 0);
+        if (path && path[0] == '[' && v->type && v->type->is_stl_string)
+            obj_addr = read_int(dbg, obj_addr + v->type->stl_str_p_off, sizeof(void *), 0);
+        if (resolve_member_path(v, path, &pr) != 0) return -1;
+    }
+
+    *out_addr = obj_addr + pr.offset;
+    *out_size = pr.byte_size ? pr.byte_size : 1;
+    return 0;
+}
+
 /* 列出当前帧全部局部变量（按名字去重，只取当前作用域内可见的） */
 vd_status_t vd_info_locals(const vd_debugger_t *dbg, char ***out_names,
                            char ***out_values, int *out_count)

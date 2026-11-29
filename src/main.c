@@ -142,9 +142,53 @@ static void cmd_info_break(void)
     }
 }
 
+static void cmd_info_watch(void)
+{
+    int count = 0;
+    const vd_watchpoint_t *ws = vd_watchpoints(g_dbg, &count);
+    if (!ws || count == 0) { printf("当前没有监视点。\n"); return; }
+    static const char *types[] = { "写", "读", "读写" };
+    printf("%-4s %-18s %-8s %-8s %-24s %-8s %s\n",
+           "编号", "地址", "宽度", "类型", "表达式", "命中", "寄存器");
+    printf("%-4s %-18s %-8s %-8s %-24s %-8s %s\n",
+           "----", "------------------", "--------", "--------",
+           "------------------------", "--------", "------");
+    for (int i = 0; i < count; ++i) {
+        printf("%-4d 0x%-16llx %-8lu %-8s %-24s %-8d DR%d\n",
+               i + 1, ws[i].addr, ws[i].size,
+               types[ws[i].type >= 0 && ws[i].type <= 2 ? ws[i].type : 0],
+               ws[i].expr ? ws[i].expr : "-", ws[i].hit_count, ws[i].dr);
+    }
+}
+
+static void cmd_watch_impl(const char *arg, int type, const char *label)
+{
+    if (!arg || !*arg) { printf("用法: %s <表达式>\n", label); return; }
+    if (vd_watch(g_dbg, arg, type) == VD_OK)
+        printf(COLOR_GREEN "✓ " COLOR_RESET "%s已设置: %s\n", label, arg);
+    else
+        print_error("无法设置监视点（变量不可见、位于寄存器或硬件槽位已满）");
+}
+
+static void cmd_watch(const char *arg)  { cmd_watch_impl(arg, 0, "写监视点"); }
+static void cmd_rwatch(const char *arg) { cmd_watch_impl(arg, 1, "读监视点"); }
+static void cmd_awatch(const char *arg) { cmd_watch_impl(arg, 2, "读写监视点"); }
+
 static void cmd_delete(const char *arg)
 {
-    if (!arg || !*arg) { printf("用法: delete <编号>\n"); return; }
+    if (!arg || !*arg) { printf("用法: delete <编号> | delete watch <编号>\n"); return; }
+
+    if (strncmp(arg, "watch", 5) == 0 &&
+        (arg[5] == '\0' || isspace((unsigned char)arg[5]))) {
+        const char *p = arg + 5;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (vd_delete_watchpoint(g_dbg, atoi(p)) == VD_OK)
+            print_status("监视点已删除");
+        else
+            print_error("无效的监视点编号");
+        return;
+    }
+
     int n = atoi(arg);
     if (vd_delete_breakpoint(g_dbg, n) == VD_OK)
         print_status("断点已删除");
@@ -399,10 +443,14 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "run") == 0) cmd_run(arg);
     else if (strcmp(cmd, "break") == 0) cmd_break(arg);
     else if (strcmp(cmd, "b") == 0) cmd_break(arg);
+    else if (strcmp(cmd, "watch") == 0) cmd_watch(arg);
+    else if (strcmp(cmd, "rwatch") == 0) cmd_rwatch(arg);
+    else if (strcmp(cmd, "awatch") == 0) cmd_awatch(arg);
     else if (strcmp(cmd, "info") == 0 && arg) {
         if (strcmp(arg, "break") == 0) cmd_info_break();
         else if (strcmp(arg, "locals") == 0) cmd_info_locals();
-        else printf("用法: info <break|locals>\n");
+        else if (strcmp(arg, "watch") == 0) cmd_info_watch();
+        else printf("用法: info <break|locals|watch>\n");
     }
     else if (strcmp(cmd, "delete") == 0) cmd_delete(arg);
     else if (strcmp(cmd, "continue") == 0 || strcmp(cmd, "c") == 0) cmd_continue();

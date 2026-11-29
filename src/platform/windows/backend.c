@@ -56,6 +56,7 @@ vd_debugger_t *vd_create(void)
     dbg->debug_event = vd_xmalloc(sizeof(DEBUG_EVENT));
     memset(dbg->debug_event, 0, sizeof(DEBUG_EVENT));
     vd_bp_common_init(dbg);
+    vd_watch_common_init(dbg);
     return dbg;
 }
 
@@ -65,6 +66,7 @@ void vd_destroy(vd_debugger_t *dbg)
     if (dbg->running) vd_kill(dbg);
     for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
     free(dbg->args);
+    vd_watch_clear_all(dbg);
     vd_bp_common_free(dbg);
     vd_sym_free(dbg);
     vd_lines_free(dbg);
@@ -205,6 +207,80 @@ static void set_single_step(vd_debugger_t *dbg, int on)
     SetThreadContext(dbg->h_thread, &ctx);
 }
 
+/* ------------------------------------------------------------------ */
+/* 硬件监视点：x86 调试寄存器 DR0-DR3 / DR6 / DR7                       */
+/* ------------------------------------------------------------------ */
+
+/* R/W: 01 = 写断点, 11 = 读写（x86 无纯读断点）
+ * LEN: 00=1B, 01=2B, 11=4B, 10=8B */
+static void win_dr7_config(DWORD64 *dr7, int dr, unsigned long size, int type)
+{
+    int rw = (type == 0) ? 1 : 3;
+    int len = (size == 2) ? 1 : (size == 8) ? 2 : (size == 4) ? 3 : 0;
+    *dr7 &= ~((DWORD64)3 << (16 + 2 * dr));
+    *dr7 &= ~((DWORD64)3 << (18 + 2 * dr));
+    *dr7 |= ((DWORD64)rw << (16 + 2 * dr)) | ((DWORD64)len << (18 + 2 * dr));
+    *dr7 &= ~((DWORD64)1 << (2 * dr));
+    *dr7 &= ~((DWORD64)1 << (2 * dr + 1));
+    *dr7 |= (DWORD64)1 << (2 * dr);
+}
+
+int vd_platform_set_debug_reg(const vd_debugger_t *dbg, int dr,
+                              unsigned long long addr, unsigned long size, int type)
+{
+    if (!dbg || dr < 0 || dr > 3 || !dbg->h_thread) return -1;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return -1;
+
+    switch (dr) {
+    case 0: ctx.Dr0 = addr; break;
+    case 1: ctx.Dr1 = addr; break;
+    case 2: ctx.Dr2 = addr; break;
+    default: ctx.Dr3 = addr; break;
+    }
+    ctx.Dr6 &= ~((DWORD64)0xf);
+    win_dr7_config(&ctx.Dr7, dr, size, type);
+    return SetThreadContext(dbg->h_thread, &ctx) ? 0 : -1;
+}
+
+int vd_platform_clear_debug_reg(const vd_debugger_t *dbg, int dr)
+{
+    if (!dbg || dr < 0 || dr > 3 || !dbg->h_thread) return -1;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return -1;
+
+    ctx.Dr7 &= ~((DWORD64)3 << (16 + 2 * dr));
+    ctx.Dr7 &= ~((DWORD64)3 << (18 + 2 * dr));
+    ctx.Dr7 &= ~((DWORD64)1 << (2 * dr));
+    ctx.Dr7 &= ~((DWORD64)1 << (2 * dr + 1));
+    switch (dr) {
+    case 0: ctx.Dr0 = 0; break;
+    case 1: ctx.Dr1 = 0; break;
+    case 2: ctx.Dr2 = 0; break;
+    default: ctx.Dr3 = 0; break;
+    }
+    return SetThreadContext(dbg->h_thread, &ctx) ? 0 : -1;
+}
+
+int vd_platform_debug_hit_mask(const vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->h_thread) return 0;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return 0;
+    int mask = (int)(ctx.Dr6 & 0xf);
+    if (mask) {
+        ctx.Dr6 &= ~((DWORD64)0xf);
+        SetThreadContext(dbg->h_thread, &ctx);
+    }
+    return mask;
+}
+
 static unsigned long long get_reg_hex(const CONTEXT *ctx, const char *name)
 {
 #define R(n) if (strcmp(name, #n) == 0) return ctx->n
@@ -301,6 +377,34 @@ int vd_wait(vd_debugger_t *dbg)
                 }
                 /* 系统初始断点：直接继续 */
                 ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+                continue;
+            }
+            if (code == EXCEPTION_SINGLE_STEP) {
+                int mask = vd_platform_debug_hit_mask(dbg);
+                if (mask) {
+                    /* 数据断点命中：不回退 RIP（触发指令已完成） */
+                    HANDLE hThread = OpenThread(THREAD_ALL_ACCESS, FALSE, ev->dwThreadId);
+                    if (hThread) {
+                        CONTEXT ctx;
+                        memset(&ctx, 0, sizeof(ctx));
+                        ctx.ContextFlags = CONTEXT_FULL;
+                        GetThreadContext(hThread, &ctx);
+                        dbg->h_thread = hThread;
+                        dbg->stop_addr = (unsigned long long)ctx.Rip;
+                        dbg->stop_signal = 5;
+                    }
+                    for (int d = 0; d < 4; ++d) {
+                        if (mask & (1 << d)) {
+                            vd_watchpoint_t *w = vd_watch_common_find_by_dr(dbg, d);
+                            if (w) ++w->hit_count;
+                        }
+                    }
+                    vd_frame_reset(dbg);
+                    ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_CONTINUE);
+                    return dbg->stop_signal;
+                }
+                /* 普通单步：保持原有转发行为，不破坏 step/next */
+                ContinueDebugEvent(ev->dwProcessId, ev->dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
                 continue;
             }
             /* 其他异常（访问违规等）：交给应用，若未处理则继续 */

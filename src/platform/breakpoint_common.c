@@ -126,3 +126,103 @@ int vd_bp_disable_all(vd_debugger_t *dbg)
     }
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* 监视点公共管理（数据断点）                                         */
+/* ------------------------------------------------------------------ */
+
+void vd_watch_common_init(vd_debugger_t *dbg)
+{
+    dbg->watches = NULL;
+    dbg->watch_count = 0;
+    dbg->watch_cap = 0;
+}
+
+void vd_watch_common_free(vd_debugger_t *dbg)
+{
+    for (int i = 0; i < dbg->watch_count; ++i)
+        free(dbg->watches[i].expr);
+    free(dbg->watches);
+    dbg->watches = NULL;
+    dbg->watch_count = dbg->watch_cap = 0;
+}
+
+int vd_watch_common_add(vd_debugger_t *dbg, unsigned long long addr,
+                        unsigned long size, int type, const char *expr)
+{
+    if (!dbg || !expr) return -1;
+    if (dbg->watch_count >= 4) return -1;   /* 硬件只有 DR0-DR3 四个地址寄存器 */
+
+    for (int i = 0; i < dbg->watch_count; ++i)
+        if (dbg->watches[i].addr == addr) return -1;   /* 同一地址已监视 */
+
+    if (size != 1 && size != 2 && size != 4 && size != 8) size = 4;
+    if (type < 0 || type > 2) type = 0;
+
+    if (dbg->watch_count >= dbg->watch_cap) {
+        int cap = dbg->watch_cap ? dbg->watch_cap * 2 : 4;
+        dbg->watches = vd_xrealloc(dbg->watches, sizeof(vd_watchpoint_t) * cap);
+        dbg->watch_cap = cap;
+    }
+
+    vd_watchpoint_t *w = &dbg->watches[dbg->watch_count];
+    memset(w, 0, sizeof(*w));
+    w->addr = addr;
+    w->size = size;
+    w->type = type;
+    w->enabled = 1;
+    w->expr = vd_xstrdup(expr);
+    w->dr = -1;
+
+    /* 分配一个空闲调试寄存器 */
+    int used[4] = { 0, 0, 0, 0 };
+    for (int i = 0; i < dbg->watch_count; ++i)
+        if (dbg->watches[i].dr >= 0 && dbg->watches[i].dr < 4)
+            used[dbg->watches[i].dr] = 1;
+    for (int d = 0; d < 4; ++d) {
+        if (!used[d]) { w->dr = d; break; }
+    }
+    if (w->dr < 0) { free(w->expr); return -1; }
+
+    if (dbg->running &&
+        vd_platform_set_debug_reg(dbg, w->dr, addr, size, type) != 0) {
+        free(w->expr);
+        w->dr = -1;
+        return -1;
+    }
+
+    ++dbg->watch_count;
+    return 0;
+}
+
+int vd_watch_common_remove(vd_debugger_t *dbg, int number)
+{
+    if (number < 1 || number > dbg->watch_count) return -1;
+    vd_watchpoint_t *w = &dbg->watches[number - 1];
+    if (dbg->running && w->dr >= 0)
+        vd_platform_clear_debug_reg(dbg, w->dr);
+    free(w->expr);
+    memmove(&dbg->watches[number - 1], &dbg->watches[number],
+            sizeof(vd_watchpoint_t) * (dbg->watch_count - number));
+    --dbg->watch_count;
+    return 0;
+}
+
+vd_watchpoint_t *vd_watch_common_find_by_dr(vd_debugger_t *dbg, int dr)
+{
+    for (int i = 0; i < dbg->watch_count; ++i)
+        if (dbg->watches[i].enabled && dbg->watches[i].dr == dr)
+            return &dbg->watches[i];
+    return NULL;
+}
+
+void vd_watch_clear_all(vd_debugger_t *dbg)
+{
+    if (!dbg) return;
+    if (dbg->running) {
+        for (int i = 0; i < dbg->watch_count; ++i)
+            if (dbg->watches[i].dr >= 0)
+                vd_platform_clear_debug_reg(dbg, dbg->watches[i].dr);
+    }
+    vd_watch_common_free(dbg);
+}

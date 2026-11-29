@@ -198,6 +198,11 @@ struct vd_debugger {
     int bp_count;
     int bp_cap;
 
+    /* 监视点（公共层管理，最多 4 个：DR0-DR3） */
+    vd_watchpoint_t *watches;
+    int watch_count;
+    int watch_cap;
+
     /* 命令行参数 */
     char **args;
     int argc;
@@ -248,6 +253,23 @@ void vd_bp_insert_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp);
 int  vd_bp_activate_all(vd_debugger_t *dbg);
 int  vd_bp_disable_all(vd_debugger_t *dbg);
 
+/* ---- 监视点公共管理（platform/breakpoint_common.c）---- */
+void vd_watch_common_init(vd_debugger_t *dbg);
+void vd_watch_common_free(vd_debugger_t *dbg);
+int  vd_watch_common_add(vd_debugger_t *dbg, unsigned long long addr,
+                         unsigned long size, int type, const char *expr);
+int  vd_watch_common_remove(vd_debugger_t *dbg, int number);
+vd_watchpoint_t *vd_watch_common_find_by_dr(vd_debugger_t *dbg, int dr);
+void vd_watch_clear_all(vd_debugger_t *dbg);
+
+/* ---- 平台后端实现：调试寄存器（DR0-DR3 / DR6 / DR7）---- */
+/* type: 0 = 写, 1 = 读, 2 = 读写；size: 1 / 2 / 4 / 8 */
+int vd_platform_set_debug_reg(const vd_debugger_t *dbg, int dr,
+                              unsigned long long addr, unsigned long size, int type);
+int vd_platform_clear_debug_reg(const vd_debugger_t *dbg, int dr);
+/* 返回命中的寄存器位掩码（bit0-3 对应 DR0-3），并清除状态位 */
+int vd_platform_debug_hit_mask(const vd_debugger_t *dbg);
+
 /* ---- 平台后端实现：内存字读写（地址与字均按 64 位）---- */
 int vd_platform_read_word(const vd_debugger_t *dbg, unsigned long long addr, unsigned long long *word);
 int vd_platform_write_word(const vd_debugger_t *dbg, unsigned long long addr, unsigned long long word);
@@ -280,6 +302,9 @@ unsigned long long vd_get_load_base(pid_t pid, const char *path);
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out);
 /* 条件表达式求值（条件断点用）：成功返回 0，result 为 0/1 */
 int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result);
+/* 表达式运行时地址求值（监视点用）：成功返回 0，输出地址与字节大小 */
+int vd_eval_expr_addr(vd_debugger_t *dbg, const char *expr,
+                      unsigned long long *out_addr, unsigned long *out_size);
 vd_status_t vd_info_locals(const vd_debugger_t *dbg, char ***names,
                            char ***values, int *count);
 void vd_locals_free(char **names, char **values, int count);

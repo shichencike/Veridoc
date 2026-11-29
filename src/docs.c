@@ -42,15 +42,47 @@ static const vd_doc_t g_docs[] = {
         "info break",
         "列出所有断点",
         "info break",
-        "显示每个断点的编号、地址、位置描述、命中次数和启用状态。",
+        "显示每个断点的编号、地址、位置描述、命中次数、条件表达式和启用状态。",
         "veridoc> info break"
     },
     {
         "delete",
-        "删除断点",
-        "delete <编号>",
-        "按 info break 显示的编号删除断点，并恢复目标地址处的原始指令字节。",
-        "veridoc> delete 1"
+        "删除断点或监视点",
+        "delete <编号> | delete watch <编号>",
+        "按 info break 显示的编号删除断点，并恢复目标地址处的原始指令字节；"
+        "用 delete watch 按 info watch 的编号删除监视点。",
+        "veridoc> delete 1\nveridoc> delete watch 2"
+    },
+    {
+        "watch",
+        "设置写监视点（数据断点）",
+        "watch <变量|表达式>",
+        "当指定变量或路径被写入时停下。基于 x86 调试寄存器 DR0-DR3，"
+        "表达式语法与 print 相同（支持 n、p.x、arr[i]、v[i] 等），"
+        "最多同时设置 4 个。位于寄存器中的变量无内存地址，不能监视。",
+        "veridoc> watch total\nveridoc> watch nums[2]"
+    },
+    {
+        "rwatch",
+        "设置读监视点",
+        "rwatch <变量|表达式>",
+        "当指定变量或路径被读取时停下。注意：x86 调试寄存器不支持纯读触发，"
+        "实际按读写监视生效。",
+        "veridoc> rwatch total"
+    },
+    {
+        "awatch",
+        "设置读写监视点",
+        "awatch <变量|表达式>",
+        "当指定变量或路径被读取或写入时停下，语法与 watch 相同。",
+        "veridoc> awatch total"
+    },
+    {
+        "info watch",
+        "列出所有监视点",
+        "info watch",
+        "显示每个监视点的编号、地址、监视宽度、类型、表达式、命中次数与占用的调试寄存器。",
+        "veridoc> info watch"
     },
     {
         "continue",

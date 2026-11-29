@@ -79,6 +79,31 @@ vd_status_t vd_break_cond(vd_debugger_t *dbg, const char *location,
     return VD_OK;
 }
 
+vd_status_t vd_watch(vd_debugger_t *dbg, const char *expr, int type)
+{
+    if (!dbg || !expr || !*expr) return VD_ERR_INVAL;
+    if (!dbg->running || dbg->pid <= 0) return VD_ERR_STATE;
+
+    unsigned long long addr = 0;
+    unsigned long size = 0;
+    if (vd_eval_expr_addr(dbg, expr, &addr, &size) != 0) return VD_ERR_NOTFOUND;
+    if (vd_watch_common_add(dbg, addr, size, type, expr) != 0) return VD_ERR_NOTSUP;
+    return VD_OK;
+}
+
+vd_status_t vd_delete_watchpoint(vd_debugger_t *dbg, int number)
+{
+    if (!dbg) return VD_ERR_INVAL;
+    return vd_watch_common_remove(dbg, number) == 0 ? VD_OK : VD_ERR_NOTFOUND;
+}
+
+const vd_watchpoint_t *vd_watchpoints(const vd_debugger_t *dbg, int *count)
+{
+    if (!dbg) return NULL;
+    if (count) *count = dbg->watch_count;
+    return dbg->watches;
+}
+
 vd_status_t vd_delete_breakpoint(vd_debugger_t *dbg, int number)
 {
     if (!dbg) return VD_ERR_INVAL;
