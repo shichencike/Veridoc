@@ -7,6 +7,8 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <math.h>
 
 /* ------------------------------------------------------------------ */
 /* 断点公共 API                                                        */
@@ -345,7 +347,20 @@ vd_status_t vd_eval(const vd_debugger_t *dbg, const char *expr, char **out)
         return VD_OK;
     }
 
-    *out = vd_xstrdup("<无法求值：不是寄存器/局部变量/符号/十六进制常量>");
+    /* 5. C 风格表达式：算术/比较/逻辑，复用条件断点解析引擎 */
+    double num = 0.0;
+    if (vd_eval_number((vd_debugger_t *)dbg, expr, &num) == 0) {
+        char buf[128];
+        if (num == floor(num) && num >= (double)LLONG_MIN &&
+            num <= (double)LLONG_MAX)
+            snprintf(buf, sizeof(buf), "%lld", (long long)num);
+        else
+            snprintf(buf, sizeof(buf), "%g", num);
+        *out = vd_xstrdup(buf);
+        return VD_OK;
+    }
+
+    *out = vd_xstrdup("<无法求值：不是寄存器/局部变量/符号/常量/表达式>");
     return VD_ERR_NOTFOUND;
 }
 

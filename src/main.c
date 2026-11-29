@@ -331,6 +331,89 @@ static void cmd_disasm(const char *arg)
     vd_free(out);
 }
 
+/* 解析用户地址：支持 0x 十六进制、寄存器名与纯十进制；失败返回 -1 */
+static int parse_addr_arg(const char *s, unsigned long long *out)
+{
+    if (!s || !*s) return -1;
+    char *end = NULL;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        *out = strtoull(s + 2, &end, 16);
+        if (end == s + 2) return -1;
+    } else {
+        /* 寄存器名优先（rax/rip 等），避免与十进制混淆 */
+        vd_regs_t regs;
+        if (g_dbg && vd_get_regs(g_dbg, &regs) == VD_OK) {
+            const char *names[] = { "rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","rip",
+                                    "r8","r9","r10","r11","r12","r13","r14","r15" };
+            unsigned long long vals[] = { regs.rax,regs.rbx,regs.rcx,regs.rdx,regs.rsi,regs.rdi,
+                                          regs.rbp,regs.rsp,regs.rip,regs.r8,regs.r9,regs.r10,
+                                          regs.r11,regs.r12,regs.r13,regs.r14,regs.r15 };
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+                if (strcmp(s, names[i]) == 0) { *out = vals[i]; return 0; }
+            }
+        }
+        *out = strtoull(s, &end, 10);
+        if (end == s) return -1;
+    }
+    while (*end == ' ' || *end == '\t') ++end;
+    return (*end == '\0') ? 0 : -1;
+}
+
+/* 内存查看：hex 字节 + ASCII，每行 16 字节 */
+static void cmd_x(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: x <地址|寄存器> [字节数]\n"); return; }
+    if (!g_dbg || !vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+
+    /* 拆出地址与可选的字节数 */
+    char addr_token[128];
+    size_t n = 0;
+    while (arg[n] && !isspace((unsigned char)arg[n]) && n < sizeof(addr_token) - 1) ++n;
+    memcpy(addr_token, arg, n);
+    addr_token[n] = '\0';
+    const char *rest = arg + n;
+    while (*rest && isspace((unsigned char)*rest)) ++rest;
+
+    unsigned long long addr = 0;
+    if (parse_addr_arg(addr_token, &addr) != 0) { print_error("无效地址"); return; }
+
+    size_t bytes = 64;
+    if (*rest) {
+        char *end = NULL;
+        unsigned long long v = strtoull(rest, &end, 0);
+        if (end == rest || *end != '\0' || v == 0 || v > 4096) {
+            print_error("字节数须为 1-4096");
+            return;
+        }
+        bytes = (size_t)v;
+    }
+
+    unsigned char *buf = (unsigned char *)malloc(bytes);
+    if (!buf) { print_error("内存分配失败"); return; }
+    if (vd_read_mem(g_dbg, addr, buf, bytes) != VD_OK) {
+        print_error("无法读取该地址的内存");
+        free(buf);
+        return;
+    }
+
+    printf(COLOR_BOLD "内存 @ 0x%llx (%zu 字节):" COLOR_RESET "\n", addr, bytes);
+    for (size_t off = 0; off < bytes; off += 16) {
+        printf("0x%016llx  ", addr + off);
+        for (size_t i = 0; i < 16; ++i) {
+            if (off + i < bytes) printf("%02x ", buf[off + i]);
+            else printf("   ");
+            if (i == 7) printf(" ");
+        }
+        printf(" |");
+        for (size_t i = 0; i < 16 && off + i < bytes; ++i) {
+            unsigned char ch = buf[off + i];
+            putchar(ch >= 0x20 && ch <= 0x7e ? (int)ch : '.');
+        }
+        printf("|\n");
+    }
+    free(buf);
+}
+
 static void cmd_print(const char *arg)
 {
     if (!arg || !*arg) { printf("用法: print <表达式>\n"); return; }
@@ -464,6 +547,7 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "regs") == 0) cmd_regs();
     else if (strcmp(cmd, "disasm") == 0) cmd_disasm(arg);
     else if (strcmp(cmd, "print") == 0 || strcmp(cmd, "p") == 0) cmd_print(arg);
+    else if (strcmp(cmd, "x") == 0) cmd_x(arg);
     else if (strcmp(cmd, "set") == 0) cmd_set(arg);
     else if (strcmp(cmd, "where") == 0) cmd_where();
     else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "h") == 0) {

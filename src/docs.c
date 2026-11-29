@@ -200,6 +200,15 @@ static const vd_doc_t g_docs[] = {
         "veridoc> set n = 10\nveridoc> set result = 0x2a\nveridoc> set x = -3.5\nveridoc> set p.x = 42\nveridoc> set nums[2] = 99\nveridoc> set v[1] = 99\nveridoc> set s[0] = 72\nveridoc> set this->value_ = 9"
     },
     {
+        "x",
+        "查看原始内存",
+        "x <地址|寄存器> [字节数]",
+        "从被调试进程读取内存并以十六进制+ASCII形式显示，每行16字节。"
+        "地址支持 0x 十六进制、十进制或寄存器名（如 x rsp 64）；"
+        "字节数默认64，最大4096。需程序处于运行状态。",
+        "veridoc> x rsp 64\nveridoc> x 0x7ffd1234 32"
+    },
+    {
         "where",
         "查看当前停止位置",
         "where",

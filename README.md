@@ -36,6 +36,8 @@ Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调�
 - **位域**：按 DWARF `bit_size`/`bit_offset` 提取，有符号位域正确符号扩展，`set` 采用读-改-写不影响相邻位；纯标准 C 移位掩码实现，无编译器私有扩展
 - **调用栈回溯**：基于帧指针链，显示层级、地址、函数名与源码位置
 - **统一反汇编**：基于 Capstone，三平台一致，逐条指令带地址输出
+- **表达式求值**：`print` 除变量与路径外，还支持 C 风格算术（`+ - * / %`）、比较、逻辑与寄存器操作数，如 `print i * 2 + 1`、`print rax + 1`
+- **内存查看**：`x <地址|寄存器> [字节数]` 以十六进制 + ASCII 转储任意进程内存，便于检查指针指向与原始布局
 - **精确文档**：`help <命令>` 给出用法、说明与示例，与实际实现逐一对应
 - **Tab 补全**：readline 可用时自动补全命令（Windows/精简环境用 fgets 交互）
 
@@ -121,6 +123,8 @@ veridoc> regs                  # 查看寄存器
 veridoc> disasm 24             # 反汇编当前位置 24 字节
 veridoc> step / next / finish  # 单步进入 / 跳过 / 运行到返回
 veridoc> print rax             # 求值寄存器
+veridoc> print n * 2 + 1       # 求值 C 表达式（变量/寄存器/算术/比较/逻辑）
+veridoc> x rsp 32              # 查看栈内存（hex + ASCII）
 veridoc> print n               # 求值局部变量（需 -g 编译）
 veridoc> print p               # 结构体显示聚合摘要 {x = 3, y = 7}
 veridoc> print line.a.y        # 嵌套成员路径
@@ -169,7 +173,8 @@ veridoc> quit                  # 退出
 | `down` | | 移动到下层帧 |
 | `regs` | | 寄存器 |
 | `disasm` | | 反汇编 |
-| `print` | `p` | 表达式求值 |
+| `print` | `p` | 变量 / C 表达式求值 |
+| `x` | | 查看原始内存（hex + ASCII） |
 | `where` | | 当前位置 |
 | `help` | `h` | 命令文档 |
 | `quit` | `q` | 退出 |
@@ -177,17 +182,17 @@ veridoc> quit                  # 退出
 ## 测试与 CI
 
 ```bash
-./tests/run_tests.sh              # Linux 端到端测试（91 项）
+./tests/run_tests.sh              # Linux 端到端测试（100 项）
 ./tests/run_pe_dwarf_test.sh      # PE 内嵌 DWARF 变量解码验证（需 mingw-w64）
 ```
 
-端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历、条件断点（比较/逻辑/取模/永假跳过）、监视点写触发与删除（共 91 项）。
+端到端验证断点、源码定位、调用栈、寄存器、反汇编、单步、print、DWARF 局部变量求值、多帧变量选择、`info locals`、`set` 变量写入、C++ 符号反修饰与成员函数、结构体/嵌套成员展开、`ptr->field` 与 `this->field` 读写、数组摘要与 `arr[i]` / `p[i]` 索引读写、`std::vector` 摘要与 `v[i]` 索引读写、`std::string` 显示（SSO/堆/空串）与 `s[i]` 字符索引、位域读取/符号扩展/写入、`std::map` 红黑树遍历、条件断点（比较/逻辑/取模/永假跳过）、监视点写触发与删除、`print` C 表达式求值（算术/比较/逻辑/寄存器）、`x` 内存查看（共 100 项）。
 
 GitHub Actions 在每次推送到 `main` 和 PR 时自动运行四条验证线：
 
 | Job | 内容 |
 | --- | --- |
-| `linux-full` | 完整依赖构建 + 91 项端到端测试 |
+| `linux-full` | 完整依赖构建 + 100 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
 | `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
@@ -259,7 +264,8 @@ tests/
 | 断点 / 单步 / 继续 | ✓ | ✓ | ✓ |
 | 条件断点（`if <表达式>`） | ✓ | ✓ | ✓ |
 | 监视点（DR0-DR3 数据断点） | ✓ (x86) | ✓ (ARM 需适配) | ✓ (x86) |
-| 寄存器 / 内存 / 反汇编 | ✓ | ✓ | ✓ |
+| 寄存器 / 内存查看 / 反汇编 | ✓ | ✓ | ✓ |
+| C 表达式求值 (`print`) | ✓ | ✓ | ✓ |
 | 符号名解析 | ✓ (ELF) | ✓ (ELF) | ✓ (PE) |
 | 源码行号 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |
 | 局部变量求值 | ✓ (DWARF) | 可选 | ✓ (PE 内嵌 DWARF，需 libdwarf) |

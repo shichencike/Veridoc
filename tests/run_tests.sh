@@ -231,6 +231,21 @@ OUT=$(printf 'break watch_demo.c:6\nrun\ncontinue\nawatch x\ninfo watch\nquit\n'
 check "读写监视点设置" "$OUT" "读写监视点已设置"
 check "监视点类型显示为读写" "$OUT" "读写"
 
+echo "[测试 21] print 表达式求值（算术/比较/逻辑/寄存器）"
+OUT=$(printf 'break cond_demo.c:8\nrun\ncontinue\nprint i + 1\nprint 1+2*3\nprint i == 0\nprint i >= 0 && i < 5\nprint rax + 1\nquit\n' | timeout 20 ./veridoc build-cmake/cond-test 2>&1)
+check "print 变量参与算术" "$OUT" "i + 1 = 1"
+check "print 纯算术表达式" "$OUT" "1+2\*3 = 7"
+check "print 比较表达式" "$OUT" "i == 0 = 1"
+check "print 逻辑表达式" "$OUT" "i >= 0 && i < 5 = 1"
+check "print 寄存器参与表达式" "$OUT" "rax + 1 = 1"
+
+echo "[测试 22] 内存查看命令 x"
+OUT=$(printf 'break watch_demo.c:6\nrun\ncontinue\nx rsp 32\nhelp x\nquit\n' | timeout 20 ./veridoc build-cmake/watch-test 2>&1)
+check "x 按寄存器查看内存" "$OUT" "内存 @ 0x"
+check "x 输出十六进制字节" "$OUT" "0x0000"
+check "x 输出 ASCII 区" "$OUT" " |"
+check "x 帮助文档" "$OUT" "用法: x <地址|寄存器>"
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

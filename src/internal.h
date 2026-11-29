@@ -300,6 +300,8 @@ unsigned long long vd_get_load_base(pid_t pid, const char *path);
 
 /* ---- DWARF 变量求值（公共层 var_eval.c）---- */
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out);
+/* 通用数值表达式求值：成功返回 0，out 为 double 值 */
+int vd_eval_number(vd_debugger_t *dbg, const char *expr, double *out);
 /* 条件表达式求值（条件断点用）：成功返回 0，result 为 0/1 */
 int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result);
 /* 表达式运行时地址求值（监视点用）：成功返回 0，输出地址与字节大小 */

@@ -39,6 +39,16 @@ static int reg_value(const vd_regs_t *r, int dwarf_reg, unsigned long long *out)
     }
 }
 
+/* 按名字查 x86-64 通用寄存器（表达式中的 rax/rip 等） */
+static int reg_by_name(const vd_regs_t *r, const char *name, unsigned long long *out)
+{
+#define R(n) if (strcmp(name, #n) == 0) { *out = r->n; return 0; }
+    R(rax) R(rbx) R(rcx) R(rdx) R(rsi) R(rdi) R(rbp) R(rsp) R(rip)
+    R(r8) R(r9) R(r10) R(r11) R(r12) R(r13) R(r14) R(r15)
+#undef R
+    return -1;
+}
+
 /* ---- CFI 解释器所需的 LEB128 解码 ---- */
 static unsigned long long cfi_uleb(const unsigned char *p, size_t len, size_t *i)
 {
@@ -930,6 +940,15 @@ static double cond_primary(cond_ctx_t *c)
     char *name = vd_xmalloc(len + 1);
     memcpy(name, start, len);
     name[len] = '\0';
+
+    /* 寄存器名优先，其次才是 DWARF 变量/成员路径 */
+    unsigned long long rv = 0;
+    if (reg_by_name(c->regs, name, &rv) == 0) {
+        free(name);
+        return (double)rv;
+    }
+    if (!c->func) { c->error = 1; free(name); return 0.0; }
+
     char *text = eval_var_string(c->dbg, c->regs, c->func, c->rel_pc, name);
     free(name);
     if (!text) { c->error = 1; return 0.0; }
@@ -1040,17 +1059,19 @@ static double cond_or(cond_ctx_t *c)
     return a;
 }
 
-/* 在当前帧上下文求值 C 风格条件表达式；成功返回 0，*result 为 0/1 */
-int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result)
+/* 在当前帧上下文求值 C 风格表达式，返回 double 数值 */
+int vd_eval_number(vd_debugger_t *dbg, const char *expr, double *out)
 {
-    if (!dbg || !expr || !result) return -1;
-    *result = 0;
-    if (dbg->pid <= 0 || !dbg->funcs) return -1;
+    if (!dbg || !expr || !out) return -1;
+    *out = 0.0;
+    if (dbg->pid <= 0) return -1;
 
     vd_regs_t regs;
+    memset(&regs, 0, sizeof(regs));
     unsigned long rel_pc = 0;
     vd_func_desc_t *f = NULL;
-    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return -1;
+    /* 定位失败时仍允许纯字面量/寄存器表达式，只是无法解析局部变量 */
+    (void)frame_context(dbg, &regs, &rel_pc, &f);
 
     cond_ctx_t c;
     memset(&c, 0, sizeof(c));
@@ -1063,6 +1084,17 @@ int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result)
     double v = cond_or(&c);
     cond_space(&c);
     if (c.error || *c.p != '\0') return -1;
+    *out = v;
+    return 0;
+}
+
+/* 条件断点适配：把数值表达式的非零结果视为真 */
+int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result)
+{
+    if (!result) return -1;
+    *result = 0;
+    double v = 0.0;
+    if (vd_eval_number(dbg, expr, &v) != 0) return -1;
     *result = (v != 0.0) ? 1 : 0;
     return 0;
 }
