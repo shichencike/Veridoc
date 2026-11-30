@@ -158,6 +158,57 @@ vd_status_t vd_until(vd_debugger_t *dbg, const char *spec)
     return vd_continue(dbg);
 }
 
+/* ------------------------------------------------------------------ */
+/* 源码级单步（step / next）                                            */
+/*                                                                     */
+/* 指令级原语由各平台后端提供（vd_stepi / vd_nexti）。这里在其上做     */
+/* 「重复单步直到源码行变化」的包装：无行号信息时自动退化为指令级，    */
+/* 与 gdb 的 step/next 语义一致。                                      */
+/* ------------------------------------------------------------------ */
+
+#define VD_LINE_STEP_MAX 20000   /* 单次行步进的指令上限，防御死循环 */
+
+/* 单步陷阱的停止信号编号：POSIX SIGTRAP = 5，Win32 EXCEPTION_SINGLE_STEP 也映射为 5。
+   这里用字面量以避免 Windows 头文件不含 SIGTRAP 的问题。 */
+#define VD_TRAP_SIGNAL 5
+
+static int vd_cur_line(const vd_debugger_t *dbg, char *file, size_t len, int *line)
+{
+    vd_regs_t regs;
+    if (vd_get_regs(dbg, &regs) != VD_OK) return 0;
+    if (vd_addr_to_line(dbg, regs.rip, file, len, line) != VD_OK) return 0;
+    return *line > 0;
+}
+
+static vd_status_t vd_line_step(vd_debugger_t *dbg, int over)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+    vd_frame_reset(dbg);
+
+    char start_file[512];
+    int start_line = 0;
+    if (!vd_cur_line(dbg, start_file, sizeof(start_file), &start_line))
+        return over ? vd_nexti(dbg) : vd_stepi(dbg);
+
+    for (int i = 0; i < VD_LINE_STEP_MAX; ++i) {
+        vd_status_t st = over ? vd_nexti(dbg) : vd_stepi(dbg);
+        if (st != VD_OK) return st;
+        if (!dbg->running) return VD_OK;
+        /* 单步期间触发了其它信号（崩溃等）：立即停下交给用户 */
+        if (dbg->stop_signal != VD_TRAP_SIGNAL) return VD_OK;
+
+        char file[512];
+        int line = 0;
+        if (!vd_cur_line(dbg, file, sizeof(file), &line)) continue;
+        if (line != start_line || strcmp(file, start_file) != 0)
+            return VD_OK;
+    }
+    return VD_OK;
+}
+
+vd_status_t vd_step(vd_debugger_t *dbg) { return vd_line_step(dbg, 0); }
+vd_status_t vd_next(vd_debugger_t *dbg) { return vd_line_step(dbg, 1); }
+
 vd_status_t vd_watch(vd_debugger_t *dbg, const char *expr, int type)
 {
     if (!dbg || !expr || !*expr) return VD_ERR_INVAL;

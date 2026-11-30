@@ -574,8 +574,32 @@ static vd_status_t vd_step_internal(vd_debugger_t *dbg)
     return VD_OK;
 }
 
-vd_status_t vd_step(vd_debugger_t *dbg) { return vd_step_internal(dbg); }
-vd_status_t vd_next(vd_debugger_t *dbg) { return vd_step_internal(dbg); }
+vd_status_t vd_stepi(vd_debugger_t *dbg) { return vd_step_internal(dbg); }
+
+vd_status_t vd_nexti(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
+
+    unsigned long long word = 0;
+    if (vd_platform_read_word(dbg, (unsigned long long)ctx.Rip, &word) != 0)
+        return vd_step_internal(dbg);
+
+    unsigned char op = (unsigned char)(word & 0xff);
+    if (op != 0xe8 && op != 0x9a && op != 0xff)
+        return vd_step_internal(dbg);   /* 非 call：退化为普通单步 */
+
+    /* call：在下一条指令处放一次性断点，运行到调用返回 */
+    unsigned long long next = (unsigned long long)ctx.Rip + (op == 0xe8 ? 5 : 2);
+    char loc[64];
+    snprintf(loc, sizeof(loc), "0x%llx", next);
+    if (vd_break_temp(dbg, loc) != VD_OK) return vd_step_internal(dbg);
+    return vd_continue(dbg);
+}
 
 vd_status_t vd_finish(vd_debugger_t *dbg)
 {

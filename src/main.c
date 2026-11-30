@@ -63,7 +63,10 @@ static void cmd_run(const char *arg)
     int argc = 0;
     if (arg && *arg) {
         /* 按空格拆分参数 */
-        char *copy = strdup(arg);
+        size_t n = strlen(arg) + 1;
+        char *copy = malloc(n);
+        if (!copy) { print_error("内存不足"); return; }
+        memcpy(copy, arg, n);
         char *tok = strtok(copy, " \t");
         while (tok && argc < 63) { args[argc++] = tok; tok = strtok(NULL, " \t"); }
         vd_set_args(g_dbg, args);
@@ -377,7 +380,7 @@ static void cmd_step(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_step(g_dbg) == VD_OK)
-        printf("单步完成。\n");
+        printf("单步完成（下一行）。\n");
     else
         print_error("单步失败");
 }
@@ -386,9 +389,27 @@ static void cmd_next(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_next(g_dbg) == VD_OK)
-        printf("单步（跳过）完成。\n");
+        printf("单步（跳过调用，下一行）完成。\n");
     else
         print_error("单步失败");
+}
+
+static void cmd_stepi(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    if (vd_stepi(g_dbg) == VD_OK)
+        printf("指令级单步完成。\n");
+    else
+        print_error("指令级单步失败");
+}
+
+static void cmd_nexti(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    if (vd_nexti(g_dbg) == VD_OK)
+        printf("指令级单步（跳过调用）完成。\n");
+    else
+        print_error("指令级单步失败");
 }
 
 static void cmd_finish(void)
@@ -630,7 +651,10 @@ static void cmd_info_locals(void)
 static void cmd_set(const char *arg)
 {
     if (!arg || !*arg) { printf("用法: set <变量> = <值>\n"); return; }
-    char *copy = strdup(arg);
+    size_t n = strlen(arg) + 1;
+    char *copy = malloc(n);
+    if (!copy) { print_error("内存不足"); return; }
+    memcpy(copy, arg, n);
     char *eq = strchr(copy, '=');
     if (!eq) { printf("用法: set <变量> = <值>\n"); free(copy); return; }
     *eq = '\0';
@@ -729,6 +753,8 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "continue") == 0 || strcmp(cmd, "c") == 0) cmd_continue();
     else if (strcmp(cmd, "step") == 0 || strcmp(cmd, "s") == 0) cmd_step();
     else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "n") == 0) cmd_next();
+    else if (strcmp(cmd, "stepi") == 0 || strcmp(cmd, "si") == 0) cmd_stepi();
+    else if (strcmp(cmd, "nexti") == 0 || strcmp(cmd, "ni") == 0) cmd_nexti();
     else if (strcmp(cmd, "finish") == 0) cmd_finish();
     else if (strcmp(cmd, "backtrace") == 0 || strcmp(cmd, "bt") == 0) cmd_backtrace();
     else if (strcmp(cmd, "frame") == 0) cmd_frame(arg);
@@ -767,8 +793,11 @@ static char *cmd_completion(const char *text, int state)
     const vd_doc_t *docs = vd_doc_all();
     for (int i = idx; docs[i].name; ++i) {
         if (strncmp(docs[i].name, text, len) == 0) {
+            size_t n = strlen(docs[i].name) + 1;
+            char *dup = malloc(n);
+            if (dup) memcpy(dup, docs[i].name, n);
             idx = i + 1;
-            return strdup(docs[i].name);
+            return dup;
         }
     }
     return NULL;

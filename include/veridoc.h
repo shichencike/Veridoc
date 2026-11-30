@@ -116,11 +116,19 @@ vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid);
 /** 继续执行。返回后 dbg 处于停止状态。 */
 vd_status_t vd_continue(vd_debugger_t *dbg);
 
-/** 单步进入（step into）一条指令。 */
+/** 源码级单步进入：执行到下一行源码（会进入被调用函数）。
+ *  无行号信息时退化为单条指令。 */
 vd_status_t vd_step(vd_debugger_t *dbg);
 
-/** 单步跳过（step over）一条指令。 */
+/** 源码级单步跳过：执行到下一行源码，跳过函数调用。
+ *  无行号信息时退化为单条指令。 */
 vd_status_t vd_next(vd_debugger_t *dbg);
+
+/** 指令级单步进入：只执行一条机器指令。 */
+vd_status_t vd_stepi(vd_debugger_t *dbg);
+
+/** 指令级单步跳过：执行一条机器指令，遇 call 则运行到其返回处。 */
+vd_status_t vd_nexti(vd_debugger_t *dbg);
 
 /** 运行到当前函数返回。 */
 vd_status_t vd_finish(vd_debugger_t *dbg);

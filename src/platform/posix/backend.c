@@ -341,6 +341,7 @@ int vd_wait(vd_debugger_t *dbg)
 {
     if (!dbg || dbg->pid <= 0) return VD_ERR_STATE;
 
+    int stop_budget = 8;   /* 单次等待中最多吞掉的内部 SIGSTOP 数 */
     for (;;) {
         int status;
         pid_t tid;
@@ -397,6 +398,18 @@ int vd_wait(vd_debugger_t *dbg)
             dbg->threads[ti].started = 1;
             dbg->threads[ti].stopped = 0;
             ptrace(PTRACE_CONT, tid, NULL, NULL);
+            continue;
+        }
+
+        /* 内部冻结产生的 SIGSTOP 可能在之后才上报；它不是用户可见的停止，
+           记下该线程已停并继续等待真正的事件。焦点线程上的残留则直接放行。 */
+        if (sig == SIGSTOP && --stop_budget > 0) {
+            if ((long long)tid == dbg->pid) {
+                ptrace(PTRACE_CONT, tid, NULL, NULL);
+            } else {
+                dbg->threads[ti].stopped = 1;
+                dbg->threads[ti].stop_signal = 0;
+            }
             continue;
         }
 
@@ -508,6 +521,48 @@ int vd_wait(vd_debugger_t *dbg)
     }
 }
 
+/*
+ * 等待焦点线程完成一次内部停顿（单步陷阱 / 临时断点），只等待焦点线程。
+ *
+ * 冻结其它线程时投递的 SIGSTOP 随时可能上报；如果用 waitpid(-1) 等待，
+ * 单步会被别的线程的停止打断：断点原字节还没执行完就重新插入，焦点线程
+ * 随后再次命中断点，表现为同一次命中被上报两次。其余线程的事件仍留在
+ * 内核队列中，由下一次 vd_wait 正常处理（内部的 SIGSTOP 在那里被吞掉）。
+ */
+static int wait_focus(vd_debugger_t *dbg, int singlestep)
+{
+    long long focus = dbg->pid;
+    for (int guard = 0; guard < 64; ++guard) {
+        int st;
+        pid_t r;
+        do { r = waitpid((pid_t)focus, &st, __WALL); } while (r < 0 && errno == EINTR);
+        if (r < 0) { dbg->running = 0; return -1; }
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+            vd_thread_remove(dbg, focus);
+            dbg->running = 0;
+            dbg->stop_signal = 0;
+            return -1;
+        }
+        if (!WIFSTOPPED(st)) continue;
+
+        int sig = WSTOPSIG(st);
+        if (((st >> 16) & 0xff) == PTRACE_EVENT_EXIT) {
+            ptrace(PTRACE_CONT, (pid_t)focus, NULL, NULL);
+            continue;
+        }
+        if (sig == SIGTRAP) { dbg->stop_signal = SIGTRAP; return 0; }
+        if (sig == SIGSTOP) {
+            /* 组停止残留：重新发起刚才的操作 */
+            ptrace(singlestep ? PTRACE_SINGLESTEP : PTRACE_CONT,
+                   (pid_t)focus, NULL, NULL);
+            continue;
+        }
+        dbg->stop_signal = sig;   /* 真正的信号（如 SIGSEGV）：交给上层 */
+        return 0;
+    }
+    return -1;
+}
+
 static vd_status_t vd_step_internal(vd_debugger_t *dbg)
 {
     vd_regs_t regs;
@@ -521,19 +576,19 @@ static vd_status_t vd_step_internal(vd_debugger_t *dbg)
 
     if (ptrace(PTRACE_SINGLESTEP, (pid_t)dbg->pid, NULL, NULL) < 0)
         return VD_ERR_SYSCALL;
-    vd_wait(dbg);
+    wait_focus(dbg, 1);
     if (bp) vd_bp_insert_byte(dbg, bp);
     return VD_OK;
 }
 
-vd_status_t vd_step(vd_debugger_t *dbg)
+vd_status_t vd_stepi(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->running) return VD_ERR_STATE;
     vd_frame_reset(dbg);
     return vd_step_internal(dbg);
 }
 
-vd_status_t vd_next(vd_debugger_t *dbg)
+vd_status_t vd_nexti(vd_debugger_t *dbg)
 {
     if (!dbg || !dbg->running) return VD_ERR_STATE;
     vd_frame_reset(dbg);
@@ -555,7 +610,7 @@ vd_status_t vd_next(vd_debugger_t *dbg)
         stop_other_threads(dbg, dbg->pid);
         if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0)
             return VD_ERR_SYSCALL;
-        vd_wait(dbg);
+        wait_focus(dbg, 0);
 
         if (have) {
             unsigned long long w;
@@ -591,7 +646,7 @@ vd_status_t vd_finish(vd_debugger_t *dbg)
     stop_other_threads(dbg, dbg->pid);
     if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0)
         return VD_ERR_SYSCALL;
-    vd_wait(dbg);
+    wait_focus(dbg, 0);
 
     unsigned long long w;
     if (vd_platform_read_word(dbg, ret_addr, &w) == 0)
@@ -619,7 +674,7 @@ vd_status_t vd_continue(vd_debugger_t *dbg)
             stop_other_threads(dbg, dbg->pid);
             if (ptrace(PTRACE_SINGLESTEP, (pid_t)dbg->pid, NULL, NULL) < 0)
                 return VD_ERR_SYSCALL;
-            vd_wait(dbg);
+            wait_focus(dbg, 1);
             vd_bp_insert_byte(dbg, bp);
         }
     }
