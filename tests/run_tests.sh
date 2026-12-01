@@ -416,6 +416,67 @@ OUT=$(printf 'break calc_square\nrun\ncontinue\nquit\n' | timeout 20 ./veridoc b
 check "continue 后打印函数与行号" "$OUT" "calc_square at .*calc.c"
 
 echo ""
+echo "[测试 32] attach 到运行中的进程：读值 / 改值 / detach 不杀"
+
+gcc -g -O0 -no-pie -o build-cmake/loop-test tests/fixtures/loop_demo.c || exit 1
+
+./build-cmake/loop-test >/dev/null 2>&1 &
+LOOP_PID=$!
+sleep 0.4
+
+OUT=$(printf "attach $LOOP_PID\np counter\nset counter = 4242\np counter\ndetach\nquit\n" | timeout 20 ./veridoc 2>&1)
+check "attach 成功并装载符号" "$OUT" "已附加到进程"
+check "attach 后能读全局变量" "$OUT" "counter = [0-9]"
+check "set 能写全局变量" "$OUT" "counter = 4242"
+check "detach 后提示进程继续运行" "$OUT" "继续独立运行"
+
+if kill -0 $LOOP_PID 2>/dev/null; then
+    echo "  ✓ detach 后目标进程仍存活"
+    PASS=$((PASS+1))
+else
+    echo "  ✗ detach 后目标进程被杀"
+    FAIL=$((FAIL+1))
+fi
+kill $LOOP_PID 2>/dev/null
+wait $LOOP_PID 2>/dev/null
+
+echo ""
+echo "[测试 33] trace：把进程执行路径写成文件"
+
+TRACE_FILE=/tmp/veridoc-trace-$$.log
+OUT=$(printf "load build-cmake/proj-test\ntrace on $TRACE_FILE\nbreak calc_sum\nrun\ncontinue\nstep\nquit\n" | timeout 20 ./veridoc 2>&1)
+check "trace 开启提示" "$OUT" "开始记录进程行为"
+
+TRACE_BODY=$(cat "$TRACE_FILE" 2>/dev/null)
+check "trace 记录 continue 位置" "$TRACE_BODY" "continue.*calc_sum at .*calc.c:10"
+check "trace 记录 step 位置" "$TRACE_BODY" "step.*calc.c:11"
+check "trace 带序号与相对时间" "$TRACE_BODY" "^000003"
+
+OUT=$(printf "load build-cmake/proj-test\ntrace off\nquit\n" | timeout 20 ./veridoc 2>&1)
+check "trace off 生效" "$OUT" "trace 未开启"
+rm -f "$TRACE_FILE"
+
+echo ""
+echo "[测试 34] source：重放调试命令脚本"
+
+SCRIPT=/tmp/vd-script-$$.vd
+cat > "$SCRIPT" <<'VDE'
+# 这行是注释，应被跳过
+load build-cmake/proj-test
+break calc_sum
+run
+continue
+step
+quit
+VDE
+
+OUT=$(printf "source $SCRIPT\nquit\n" | timeout 20 ./veridoc 2>&1)
+check "source 逐条执行并统计" "$OUT" "已执行 5 条命令"
+check "脚本中的 step 生效" "$OUT" "calc.c:11"
+check "脚本遇到 quit 只结束脚本" "$OUT" "veridoc> quit"
+rm -f "$SCRIPT"
+
+echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
 echo "================================"

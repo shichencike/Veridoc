@@ -8,6 +8,7 @@
 #else
 #  include <unistd.h>
 #  include <dlfcn.h>
+#  include <time.h>
 #endif
 
 void *vd_xmalloc(size_t n)
@@ -49,7 +50,12 @@ char *vd_demangle(const char *name)
         tried = 1;
         void *h = dlopen("libstdc++.so.6", RTLD_LAZY);
         if (!h) h = dlopen("libc++abi.so.1", RTLD_LAZY);
-        if (h) fn = (demangle_fn)dlsym(h, "__cxa_demangle");
+        if (h) {
+            void *sym = dlsym(h, "__cxa_demangle");
+            /* ISO C 不允许 void* 直接转函数指针（-Wpedantic 会报）。
+               用 memcpy 搬运；两者宽度不同的平台直接放弃反修饰。 */
+            if (sym && sizeof(fn) == sizeof(sym)) memcpy(&fn, &sym, sizeof(fn));
+        }
     }
     if (!fn) return NULL;
 
@@ -78,4 +84,21 @@ char *vd_path_absolute(const char *path)
     }
 #endif
     return vd_xstrdup(path);
+}
+
+/* 单调微秒：trace 的相对时间基准。
+   用微秒而不是毫秒——连续的 step 往往在 1ms 内走完，毫秒精度会显示成
+   一串相同的时间戳，看起来像"没记录时间"。
+   Windows 用 GetTickCount64（毫秒）乘以 1000，POSIX 用 CLOCK_MONOTONIC。
+   刻意不用 timespec_get/TIME_UTC——MinGW 的头文件不提供这个 C11 宏。 */
+unsigned long long vd_now_us(void)
+{
+#ifdef VD_WINDOWS
+    return (unsigned long long)GetTickCount64() * 1000ULL;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000ULL +
+           (unsigned long long)(ts.tv_nsec / 1000);
+#endif
 }

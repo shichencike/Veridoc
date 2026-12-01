@@ -788,6 +788,70 @@ DWARF 里的 `DW_AT_name` 常是相对路径（`src/calc.c`、`../lib/x.c`）。
 - 继续后不再被 SIGSTOP 反复打断；
 - 非 PIE、跨目录、任意 cwd 下断点与源码定位都正确。
 
+## 第十八轮：attach 不是"把 run 反过来"
+
+自用场景里最常发生的事不是"从头跑一遍"，而是"程序已经卡住了，我想看看它"。
+这一轮把 attach 补成真正可用的功能，顺手撞出三个坑。
+
+### 坑一：attach 的 SIGSTOP 被自己的"防抖"逻辑吃掉了
+
+`PTRACE_ATTACH` 会让目标进入组停止并发一个 SIGSTOP。原来的实现直接调用
+`vd_wait` 等这个停止——但 `vd_wait` 里有一段"吞掉内部 SIGSTOP"的逻辑
+（上一轮为了修 all-stop 抖动加的），于是 attach 的初始停止被当成噪声，
+`PTRACE_CONT` 放行后进程继续跑，`vd_wait` 永远等下一个停止事件。
+
+现象很迷惑：`attach <pid>` 之后没有任何输出，进程状态还是 `S`（在跑），
+调试器却卡死了。
+
+**教训**：为某个场景加的"智能过滤"不能复用到另一个场景。attach 的第一次
+等待必须自己 `waitpid(pid, __WALL)`，拿到 WIFSTOPPED 就走，不经过 `vd_wait`。
+
+### 坑二：调试器一退出，被 attach 的程序就没了
+
+`DebugActiveProcess` 的默认行为是"调试器终止时连带杀死目标"。这对 launch
+模式合理，对 attach 就是灾难——用户只是想看一眼，结果程序被杀了。
+
+修法只有一行 `DebugSetProcessKillOnExit(FALSE)`，但必须在 attach 成功后立刻
+调用。同时 `vd_destroy` 要区分来源：`attached` 的进程走 detach，launch 的
+才走 kill。
+
+### 坑三：detach 前不还原 INT3，目标会踩到"自己的断点"
+
+断点是往目标内存写 `0xCC`。如果直接 `PTRACE_DETACH` / `DebugActiveProcessStop`
+就放手，进程恢复执行时执行到 `0xCC`，会收到一个"从没设过"的 SIGTRAP——
+在没有调试器接管的情况下，按默认动作直接终止。
+
+所以 detach 的顺序必须是：先 `vd_bp_disable_all`（逐字节写回原指令），
+再解除附加。Windows 侧同理，`WriteProcessMemory` 写完再 `DebugActiveProcessStop`。
+
+### 顺带修掉的两个"看起来对但错"的问题
+
+- **行号表的越界回退**：`vd_line_by_addr` 取"最后一个 addr <= 查询地址"的
+  条目。attach 到 `usleep` 里时，libc 地址远大于程序最后一行的地址，于是
+  命中最后一条，显示成源码最后一行 `}`。加了上界校验：最后一条要用符号表
+  确认地址仍在某个函数内，否则不命中。
+- **全局变量读不到**：DWARF 的变量查找只在当前函数的 DIE 树里走，`counter`
+  这种全局变量挂在编译单元下，`p counter` 直接落空，只返回符号地址
+  `0x404030 <counter>`。现在查不到时退到符号表，按 `st_size` 读内存；
+  `set` 同样回退，直接写回符号地址。代价是失去类型信息（按无符号解释），
+  但"能看能改"比"类型完美但读不到"有用得多。
+
+### 新能力：trace 把执行路径写成文件
+
+"现在停在哪"用 `where`，"它到底走过哪些地方"用 `trace on <文件>`。
+每次停止写一行：序号、相对毫秒、线程、事件、地址、函数、`文件:行`。
+每行立即 `fflush`——崩溃时最后几行不能留在缓冲区里。
+
+事件名由命令设置（run/continue/step/next/stepi/nexti/finish/attach），
+`print_location_header` 统一落盘，所以覆盖了所有"程序停下来"的时刻。
+
+### 验证
+
+- 新夹具 `loop_demo.c`：持续累加 40 秒，供 attach 期间读值 / 改值 / 存活检查；
+- 测试 32：attach → `p counter` → `set counter = 4242` → detach，断言进程仍存活；
+- 测试 33：trace 文件里能读到 continue / step 的位置行与序号；
+- 测试数 155 → 165，全绿；Windows 交叉、严格 C11 均通过。
+
 ## 已知边界（实测）
 
 - 复合类型已支持 C/C++ 结构体/类/联合体、数组、`std::vector`、`std::string`、`std::map` 与位域
@@ -817,6 +881,10 @@ DWARF 里的 `DW_AT_name` 常是相对路径（`src/calc.c`、`../lib/x.c`）。
   `SIGTRAP` 由断点/单步机制专用，不可捕获；捕获点不改变信号本身的处理语义。
 - 进程启动后到 exec 完成之间产生的信号（如 `raise(SIGALRM)` 紧跟在 main 之前）会被"启动期
   信号"规则放行，这类信号在 `run` 阶段不会停下来报告，只有后续再次出现时才会被观察。
+- attach 的进程在 Windows 上需要管理员权限才能启用 `SeDebugPrivilege`；受保护进程（PPL）即使
+  管理员也打不开。`SeDebugPrivilege` 给的是"绕过 ACL 打开任意进程句柄"，不是操作系统级的任意权限。
+- attach 后全局变量按符号表的 `st_size` 读取，缺少 DWARF 类型信息，负数会按无符号显示；
+  成员路径（`obj.field`、`p->x`）仍需 DWARF 支持，符号表回退不处理。
 - 信号处置信息（是否装了处理器）来自 `/proc/<pid>/status` 的 SigCgt/SigIgn，读取的是**进程级**
   状态；多线程程序里线程私有屏蔽字（pthread_sigmask）不参与判断，可能导致个别信号的
   "继续"语义偏向进程默认值。

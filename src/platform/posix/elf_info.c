@@ -112,6 +112,20 @@ void vd_sym_free(vd_debugger_t *dbg)
     dbg->symbol_count = 0;
 }
 
+int vd_sym_query(const vd_debugger_t *dbg, const char *name,
+                 unsigned long *addr, unsigned long *size, int *is_object)
+{
+    if (!dbg || !name) return -1;
+    for (int i = 0; i < dbg->symbol_count; ++i) {
+        if (strcmp(dbg->symbols[i].name, name) != 0) continue;
+        if (addr) *addr = dbg->symbols[i].value;
+        if (size) *size = dbg->symbols[i].size;
+        if (is_object) *is_object = (dbg->symbols[i].type == 1);  /* STT_OBJECT */
+        return 0;
+    }
+    return -1;
+}
+
 unsigned long vd_sym_lookup(const vd_debugger_t *dbg, const char *name)
 {
     if (!dbg || !name) return 0;

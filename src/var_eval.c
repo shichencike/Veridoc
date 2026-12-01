@@ -861,19 +861,90 @@ static char *eval_var_string(vd_debugger_t *dbg, const vd_regs_t *regs,
 }
 
 /* 在当前帧按名称求值局部变量/参数（支持 obj.field 路径） */
+/*
+ * 全局 / 静态变量的符号表回退。
+ *
+ * DWARF 的变量查找只在"当前函数"的 DIE 树里走，全局变量挂在编译单元下，
+ * 因此 p counter 会落空。符号表里有它的地址与大小，足够读出标量值。
+ * 类型信息缺失，按无符号解释；需要类型/成员访问时应当补 DWARF 的 CU 级查找。
+ *
+ * 只接受简单标识符：a.b / p->x 依赖类型布局，符号表给不了答案。
+ */
+static int simple_ident(const char *name)
+{
+    if (!name || !*name) return 0;
+    for (const char *p = name; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == ':')) return 0;
+    }
+    return 1;
+}
+
+static vd_status_t eval_global_symbol(vd_debugger_t *dbg, const char *name, char **out)
+{
+    if (!simple_ident(name)) return VD_ERR_NOTFOUND;
+
+    unsigned long addr = 0, size = 0;
+    int is_obj = 0;
+    if (vd_sym_query(dbg, name, &addr, &size, &is_obj) != 0) return VD_ERR_NOTFOUND;
+    if (!is_obj) return VD_ERR_NOTFOUND;   /* 函数由上层按"地址 <名字>"显示 */
+
+    size_t n = size;
+    if (n == 0 || n > 8) n = 8;
+    unsigned char raw[8] = {0};
+    if (vd_read_mem(dbg, (unsigned long long)addr + dbg->load_base, raw, n) != VD_OK)
+        return VD_ERR_NOTFOUND;
+
+    unsigned long long u = 0;
+    for (size_t i = 0; i < n; ++i) u |= (unsigned long long)raw[i] << (8 * i);
+
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%llu (0x%llx)", u, u);
+    *out = vd_xstrdup(buf);
+    return *out ? VD_OK : VD_ERR_NOMEM;
+}
+
+static vd_status_t set_global_symbol(vd_debugger_t *dbg, const char *name, const char *value)
+{
+    if (!simple_ident(name)) return VD_ERR_NOTFOUND;
+
+    unsigned long addr = 0, size = 0;
+    int is_obj = 0;
+    if (vd_sym_query(dbg, name, &addr, &size, &is_obj) != 0 || !is_obj)
+        return VD_ERR_NOTFOUND;
+
+    char *end = NULL;
+    unsigned long long v = strtoull(value, &end, 0);
+    if (end == value) return VD_ERR_PARSE;
+
+    size_t n = size ? size : 8;
+    if (n > 8) return VD_ERR_NOTSUP;
+    unsigned char raw[8];
+    for (size_t i = 0; i < n; ++i) raw[i] = (unsigned char)((v >> (8 * i)) & 0xff);
+
+    return vd_write_mem(dbg, (unsigned long long)addr + dbg->load_base, raw, n) == VD_OK
+               ? VD_OK : VD_ERR_SYSCALL;
+}
+
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
 {
     if (!dbg || !name || !out) return VD_ERR_INVAL;
     *out = NULL;
-    if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_NOTFOUND;
 
-    vd_regs_t regs;
-    unsigned long rel_pc = 0;
-    vd_func_desc_t *f = NULL;
-    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return VD_ERR_NOTFOUND;
+    /* 先按 DWARF 作用域查（局部/参数，带完整类型）；查不到再退到符号表。
+       不能因为 funcs == NULL 就提前返回——attach 到没带 -g 的程序时，
+       全局变量仍然应该能看。 */
+    if (dbg->pid > 0 && dbg->funcs) {
+        vd_regs_t regs;
+        unsigned long rel_pc = 0;
+        vd_func_desc_t *f = NULL;
+        if (frame_context(dbg, &regs, &rel_pc, &f) == 0) {
+            *out = eval_var_string(dbg, &regs, f, rel_pc, name);
+            if (*out) return VD_OK;
+        }
+    }
 
-    *out = eval_var_string(dbg, &regs, f, rel_pc, name);
-    return *out ? VD_OK : VD_ERR_NOTFOUND;
+    return eval_global_symbol(dbg, name, out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1247,18 +1318,25 @@ static int parse_value(int encoding, const char *text,
 vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *value)
 {
     if (!dbg || !name || !value) return VD_ERR_INVAL;
-    if (dbg->pid <= 0 || !dbg->funcs) return VD_ERR_STATE;
+    if (dbg->pid <= 0) return VD_ERR_STATE;
 
     vd_regs_t regs;
     unsigned long rel_pc = 0;
     vd_func_desc_t *f = NULL;
-    if (frame_context(dbg, &regs, &rel_pc, &f) != 0) return VD_ERR_NOTFOUND;
+    /* 没有调试信息（release 构建 / attach 到剥离符号的进程）时，
+       只剩符号表这一条路：全局变量按它的地址与大小写回。 */
+    if (!dbg->funcs || frame_context(dbg, &regs, &rel_pc, &f) != 0)
+        return set_global_symbol(dbg, name, value);
 
     char base[256];
     int arrow = 0;
     const char *path = split_path(name, base, sizeof(base), &arrow);
     vd_var_desc_t *v = find_var(f, base, rel_pc);
-    if (!v) return VD_ERR_NOTFOUND;
+    if (!v) {
+        /* 不在当前函数作用域：可能是全局/静态变量，直接按符号地址写 */
+        if (arrow) return VD_ERR_NOTFOUND;
+        return set_global_symbol(dbg, name, value);
+    }
 
     eval_result_t res;
     if (eval_expr(dbg, &regs, v, rel_pc, &res) != 0 || !res.has_result)

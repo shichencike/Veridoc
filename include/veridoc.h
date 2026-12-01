@@ -110,8 +110,19 @@ vd_status_t vd_set_args(vd_debugger_t *dbg, char *const argv[]);
 /** 启动被调试程序，停在执行入口前的 SIGTRAP。 */
 vd_status_t vd_run(vd_debugger_t *dbg);
 
+/** 取进程主映像的完整路径（attach 前装载符号用）。
+ *  成功返回 VD_OK，失败返回 VD_ERR_NOTFOUND。 */
+vd_status_t vd_process_image(pid_t pid, char *out, size_t out_len);
+
+/** 单调时钟微秒数（跨平台），供 trace 记录相对时间。 */
+unsigned long long vd_now_us(void);
+
 /** 附加到一个已存在的进程。 */
 vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid);
+
+/** 解除附加：恢复所有断点原字节，让进程继续独立运行。
+ *  attach 接入的进程在退出调试器时默认调用它（不会杀死目标进程）。 */
+vd_status_t vd_detach(vd_debugger_t *dbg);
 
 /** 继续执行。返回后 dbg 处于停止状态。 */
 vd_status_t vd_continue(vd_debugger_t *dbg);

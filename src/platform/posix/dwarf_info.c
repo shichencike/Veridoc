@@ -127,6 +127,19 @@ int vd_line_by_addr(const vd_debugger_t *dbg, unsigned long addr,
     }
     if (best < 0) return -1;
 
+    /* 上界校验：行表只描述本程序的地址区间。不校验的话，libc / 栈上的
+       地址会命中"最后一个 addr <= 查询值"的条目，表现为 attach 到
+       usleep 里却显示源码最后一行。
+       最后一条没有下一条可比，用符号表确认地址仍在某个函数内；
+       没有符号表（stripped）时退化为跨度阈值。 */
+    if (best + 1 < dbg->line_count) {
+        if (addr >= dbg->lines[best + 1].addr) return -1;
+    } else {
+        char fn[256];
+        int in_func = (vd_sym_by_addr(dbg, (unsigned long)addr, fn, sizeof(fn)) == 0);
+        if (!in_func && addr - dbg->lines[best].addr > 1024UL * 1024UL) return -1;
+    }
+
     snprintf(file, file_len, "%s", dbg->lines[best].file);
     *line = dbg->lines[best].line;
     return 0;

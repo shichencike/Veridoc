@@ -27,6 +27,132 @@
 
 static vd_debugger_t *g_dbg = NULL;
 
+static void print_error(const char *msg);
+static void print_status(const char *msg);
+static void dispatch(char *line);
+
+/* ------------------------------------------------------------------ */
+/* 进程行为记录（trace）                                               */
+/*                                                                    */
+/* "现在停在哪"靠 where，"它到底走过哪些地方"靠这里：每停一次写一行，  */
+/* 事后看文件就是一条执行路径，可以据此复现——崩溃前最后几行尤其有用。 */
+/* ------------------------------------------------------------------ */
+
+static FILE *g_trace = NULL;
+static unsigned long g_trace_seq = 0;
+static unsigned long long g_trace_start_us;
+static char g_trace_path[512];
+static const char *g_trace_hint = NULL;  /* 下一次 stop 记录使用的事件名 */
+
+static void trace_close(void)
+{
+    if (g_trace) { fclose(g_trace); g_trace = NULL; }
+}
+
+static void trace_record(const char *event)
+{
+    if (!g_trace) return;
+
+    double ms = (double)(vd_now_us() - g_trace_start_us) / 1000.0;
+
+    unsigned long long rip = 0;
+    char func[256] = "??";
+    char file[512] = "";
+    int line = 0;
+
+    vd_regs_t regs;
+    if (vd_get_regs(g_dbg, &regs) == VD_OK) {
+        rip = regs.rip;
+        if (vd_addr_to_func(g_dbg, rip, func, sizeof(func)) != VD_OK)
+            snprintf(func, sizeof(func), "??");
+        if (vd_addr_to_line(g_dbg, rip, file, sizeof(file), &line) != VD_OK)
+            line = 0;
+    }
+
+    int sig = vd_caught_signal(g_dbg);
+    char where[700];
+    if (line > 0)
+        snprintf(where, sizeof(where), "%s at %s:%d", func, file, line);
+    else
+        snprintf(where, sizeof(where), "%s", func);
+
+    fprintf(g_trace, "%06lu %10.3f %-6d %-9s 0x%016llx %s",
+            ++g_trace_seq, ms, vd_current_thread(g_dbg), event, rip, where);
+    if (sig > 0)
+        fprintf(g_trace, "  signal=%s(%d)", vd_signal_name(sig), sig);
+    fputc('\n', g_trace);
+    fflush(g_trace);   /* 崩溃时最后几行不能留在缓冲区里 */
+}
+
+static void cmd_trace(const char *arg)
+{
+    if (!arg || !*arg) {
+        if (g_trace)
+            printf("trace: 正在记录到 %s（已写 %lu 条）\n", g_trace_path, g_trace_seq);
+        else
+            printf("trace: 未开启。用法: trace on <文件> | trace off\n");
+        return;
+    }
+
+    if (strncmp(arg, "on", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) {
+        const char *path = arg + 2;
+        while (*path && isspace((unsigned char)*path)) ++path;
+        if (!*path) path = "veridoc-trace.log";
+
+        trace_close();
+        g_trace = fopen(path, "w");
+        if (!g_trace) { print_error("无法写入 trace 文件"); return; }
+
+        snprintf(g_trace_path, sizeof(g_trace_path), "%s", path);
+        g_trace_start_us = vd_now_us();
+        g_trace_seq = 0;
+        fprintf(g_trace, "# Veridoc trace\n");
+        fprintf(g_trace, "# seq      time(ms) thr    event     address            location\n");
+        fflush(g_trace);
+        print_status("开始记录进程行为");
+    } else if (strcmp(arg, "off") == 0) {
+        if (!g_trace) { print_error("trace 未开启"); return; }
+        trace_close();
+        print_status("已停止记录");
+    } else {
+        printf("用法: trace on <文件> | trace off\n");
+    }
+}
+
+/*
+ * source <文件>：从脚本读命令并逐条执行。
+ *
+ * 调试的可复现性一半在"程序怎么跑"（trace），另一半在"我敲了哪些命令"。
+ * 把命令写进文件，下次 source 一遍就回到同样的现场；# 开头为注释，
+ * 遇到 quit 提前结束（否则脚本会中途退出整个调试器）。
+ */
+static void cmd_source(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: source <脚本文件>\n"); return; }
+
+    FILE *fp = fopen(arg, "r");
+    if (!fp) { print_error("无法打开脚本文件"); return; }
+
+    char line[1024];
+    int executed = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p || *p == '#') continue;
+        if (strcmp(p, "quit") == 0 || strcmp(p, "q") == 0) break;
+
+        printf(COLOR_CYAN "veridoc> " COLOR_RESET "%s\n", p);
+        dispatch(p);
+        ++executed;
+    }
+    fclose(fp);
+
+    char msg[64];
+    snprintf(msg, sizeof(msg), "已执行 %d 条命令", executed);
+    print_status(msg);
+}
+
 /* ------------------------------------------------------------------ */
 /* 输出辅助                                                            */
 /* ------------------------------------------------------------------ */
@@ -74,10 +200,67 @@ static void cmd_run(const char *arg)
         free(copy);
     }
     if (vd_run(g_dbg) == VD_OK) {
+        g_trace_hint = "run";
         print_status("程序已启动，停在入口处");
         print_location_header();
     } else
         print_error("启动失败（是否已 load？）");
+}
+
+/*
+ * attach <pid>：接管一个已经在跑的进程。
+ *
+ * 先按 /proc/<pid>/exe（Windows 用 QueryFullProcessImageName）拿到映像路径
+ * 装载符号，再调 vd_attach。不这么做的话，附加之后只能看到一串裸地址，
+ * "改值"都得自己算偏移。
+ *
+ * 注意：attach 的进程调试器退出时只放手、不杀（见 vd_destroy）。
+ */
+static void cmd_attach(const char *arg)
+{
+    if (vd_is_running(g_dbg)) {
+        print_error("已有进程在调试，请先 detach 或 quit");
+        return;
+    }
+    if (!arg || !*arg) { printf("用法: attach <pid>\n"); return; }
+
+    char *end = NULL;
+    long pid = strtol(arg, &end, 0);
+    if (pid <= 0 || (end && *end && !isspace((unsigned char)*end))) {
+        print_error("pid 无效");
+        return;
+    }
+
+    char exe[1024] = {0};
+    if (vd_process_image((pid_t)pid, exe, sizeof(exe)) == VD_OK && exe[0]) {
+        if (vd_load(g_dbg, exe) == VD_OK)
+            printf("已从 %s 装载符号\n", exe);
+        else
+            printf("提示: 无法解析 %s 的调试信息，将只显示地址\n", exe);
+    } else {
+        printf("提示: 无法读取目标映像路径，将只显示地址\n");
+    }
+
+    if (vd_attach(g_dbg, (pid_t)pid) == VD_OK) {
+        g_trace_hint = "attach";
+        char msg[128];
+        snprintf(msg, sizeof(msg), "已附加到进程 %ld", pid);
+        print_status(msg);
+        print_location_header();
+    } else {
+        print_error("附加失败：Windows 需以管理员运行（SeDebugPrivilege），"
+                    "Linux 需 ptrace_scope 允许或同用户权限");
+    }
+}
+
+/* detach：撤掉断点、放开进程，让它继续独立运行（不杀） */
+static void cmd_detach(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("没有正在调试的进程"); return; }
+    if (vd_detach(g_dbg) == VD_OK)
+        print_status("已解除附加，目标进程继续独立运行");
+    else
+        print_error("解除附加失败");
 }
 
 /* 在参数中寻找独立的 "if" 关键字，拆分出「位置」与「条件」两部分 */
@@ -371,6 +554,7 @@ static void cmd_continue(void)
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_continue(g_dbg) != VD_OK) { print_error("继续失败"); return; }
     if (!vd_is_running(g_dbg)) { printf("程序已退出。\n"); return; }
+    g_trace_hint = "continue";
     int caught = vd_caught_signal(g_dbg);
     if (caught > 0)
         printf(COLOR_RED "✗ " COLOR_RESET "捕获到信号 " COLOR_BOLD "%s" COLOR_RESET
@@ -383,6 +567,7 @@ static void cmd_step(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_step(g_dbg) == VD_OK) {
+        g_trace_hint = "step";
         printf("单步完成（下一行）。\n");
         print_location_header();
     } else
@@ -393,6 +578,7 @@ static void cmd_next(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_next(g_dbg) == VD_OK) {
+        g_trace_hint = "next";
         printf("单步（跳过调用，下一行）完成。\n");
         print_location_header();
     } else
@@ -403,6 +589,7 @@ static void cmd_stepi(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_stepi(g_dbg) == VD_OK) {
+        g_trace_hint = "stepi";
         printf("指令级单步完成。\n");
         print_location_header();
     } else
@@ -413,6 +600,7 @@ static void cmd_nexti(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_nexti(g_dbg) == VD_OK) {
+        g_trace_hint = "nexti";
         printf("指令级单步（跳过调用）完成。\n");
         print_location_header();
     } else
@@ -423,6 +611,7 @@ static void cmd_finish(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
     if (vd_finish(g_dbg) == VD_OK) {
+        g_trace_hint = "finish";
         printf("已运行到函数返回。\n");
         print_location_header();
     }
@@ -516,6 +705,12 @@ static void print_location_header(void)
 {
     vd_regs_t regs;
     if (vd_get_regs(g_dbg, &regs) != VD_OK) return;
+
+    /* 每停一次记一行：调用点覆盖 run/continue/step/next/finish/attach，
+       正是所有"程序停下来"的时刻。具体事件名由调用方通过 hint 指定。 */
+    const char *ev = g_trace_hint;
+    g_trace_hint = NULL;
+    trace_record(ev ? ev : (vd_caught_signal(g_dbg) > 0 ? "signal" : "stop"));
 
     char func[256] = {0};
     if (vd_addr_to_func(g_dbg, regs.rip, func, sizeof(func)) != VD_OK)
@@ -769,6 +964,10 @@ static void dispatch(char *line)
 
     if (strcmp(cmd, "load") == 0) cmd_load(arg);
     else if (strcmp(cmd, "run") == 0) cmd_run(arg);
+    else if (strcmp(cmd, "trace") == 0) cmd_trace(arg);
+    else if (strcmp(cmd, "source") == 0 || strcmp(cmd, "src") == 0) cmd_source(arg);
+    else if (strcmp(cmd, "attach") == 0) cmd_attach(arg);
+    else if (strcmp(cmd, "detach") == 0) cmd_detach();
     else if (strcmp(cmd, "break") == 0) cmd_break(arg);
     else if (strcmp(cmd, "b") == 0) cmd_break(arg);
     else if (strcmp(cmd, "tbreak") == 0 || strcmp(cmd, "tb") == 0) cmd_tbreak(arg);
@@ -908,6 +1107,8 @@ int main(int argc, char **argv)
 #endif
     printf("\n");
 
+    trace_record("quit");
+    trace_close();
     vd_destroy(g_dbg);
     return 0;
 }

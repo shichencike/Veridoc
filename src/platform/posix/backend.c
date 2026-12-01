@@ -131,7 +131,11 @@ vd_debugger_t *vd_create(void)
 void vd_destroy(vd_debugger_t *dbg)
 {
     if (!dbg) return;
-    if (dbg->running && dbg->pid > 0) vd_kill(dbg);
+    if (dbg->running && dbg->pid > 0) {
+        /* attach 来的进程属于用户，调试器退出时只放手，不杀。 */
+        if (dbg->attached) vd_detach(dbg);
+        else vd_kill(dbg);
+    }
 
     for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
     free(dbg->args);
@@ -290,21 +294,71 @@ static void attach_existing_threads(vd_debugger_t *dbg, pid_t pid)
 vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
 {
     if (!dbg || pid <= 0) return VD_ERR_INVAL;
+    if (dbg->running) return VD_ERR_STATE;
+
     if (ptrace(PTRACE_ATTACH, pid, NULL, NULL) < 0) return VD_ERR_SYSCALL;
+
+    /* PTRACE_ATTACH 会让目标进入组停止并投递一个 SIGSTOP。这里必须自己
+       waitpid，不能走 vd_wait——vd_wait 把 SIGSTOP 当作"冻结残留"吞掉后
+       继续运行，attach 就会卡在等待一个永远不会到来的停止事件。 */
+    int st = 0;
+    if (waitpid(pid, &st, __WALL) < 0 || !WIFSTOPPED(st)) {
+        ptrace(PTRACE_DETACH, pid, NULL, NULL);
+        return VD_ERR_SYSCALL;
+    }
+    int stop_sig = WSTOPSIG(st);
+
     dbg->pid = pid;
     dbg->main_pid = pid;
+    dbg->attached = 1;
     dbg->running = 1;
+    dbg->stop_signal = stop_sig;
 
     vd_thread_common_init(dbg);
     int ti = vd_thread_add(dbg, (long long)pid);
-    if (ti >= 0) { dbg->threads[ti].started = 1; dbg->threads[ti].stopped = 1; }
+    if (ti >= 0) {
+        dbg->threads[ti].started = 1;
+        dbg->threads[ti].stopped = 1;
+        dbg->threads[ti].stop_signal = stop_sig;
+    }
     dbg->cur_thread = (ti >= 0) ? ti : -1;
 
-    vd_wait(dbg);
+    vd_regs_t regs;
+    if (vd_get_regs(dbg, &regs) == VD_OK) dbg->stop_addr = regs.rip;
 
     unsigned long opts = (unsigned long)(PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXIT);
     ptrace(PTRACE_SETOPTIONS, pid, NULL, (void *)opts);
     attach_existing_threads(dbg, pid);
+    return VD_OK;
+}
+
+/*
+ * 解除附加：撤掉所有软件断点的 INT3，再逐线程 PTRACE_DETACH。
+ *
+ * 两个细节：
+ *   - 必须先把断点原字节写回去，否则进程恢复运行后执行到 0xCC 会收到
+ *     自己没设过的 SIGTRAP；
+ *   - 若焦点线程正停在某个断点上（rip = bp_addr + 1），要先把它退回
+ *     bp_addr，否则恢复执行会跳过断点处的那条指令。
+ *     这里依赖调用方已经处理过"断点处单步越过"，所以只做原字节恢复。
+ */
+vd_status_t vd_detach(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+
+    vd_bp_disable_all(dbg);
+
+    for (int i = 0; i < dbg->thread_count; ++i) {
+        vd_thread_t *t = &dbg->threads[i];
+        if (!t->stopped) continue;
+        ptrace(PTRACE_DETACH, (pid_t)t->tid, NULL, NULL);
+        t->stopped = 0;
+        t->stop_signal = 0;
+    }
+
+    dbg->running = 0;
+    dbg->attached = 0;
+    vd_thread_common_free(dbg);
     return VD_OK;
 }
 

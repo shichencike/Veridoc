@@ -66,7 +66,11 @@ vd_debugger_t *vd_create(void)
 void vd_destroy(vd_debugger_t *dbg)
 {
     if (!dbg) return;
-    if (dbg->running) vd_kill(dbg);
+    if (dbg->running) {
+        /* attach 来的进程只是"借用"：调试器退出时放手，不杀它。 */
+        if (dbg->attached) vd_detach(dbg);
+        else vd_kill(dbg);
+    }
     for (int i = 0; i < dbg->argc; ++i) free(dbg->args[i]);
     free(dbg->args);
     vd_thread_common_free(dbg);
@@ -190,15 +194,75 @@ vd_status_t vd_run(vd_debugger_t *dbg)
     return VD_OK;
 }
 
+/* 取进程主映像路径，供 attach 前装载符号。
+   PROCESS_QUERY_LIMITED_INFORMATION 比 PROCESS_QUERY_INFORMATION 权限要求
+   更低，普通用户对自己的进程即可成功。 */
+vd_status_t vd_process_image(pid_t pid, char *out, size_t out_len)
+{
+    if (!out || out_len < 2) return VD_ERR_INVAL;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return VD_ERR_NOTFOUND;
+    DWORD n = (DWORD)out_len;
+    BOOL ok = QueryFullProcessImageNameA(h, 0, out, &n);
+    CloseHandle(h);
+    if (!ok) { out[0] = '\0'; return VD_ERR_NOTFOUND; }
+    return VD_OK;
+}
+
+/*
+ * 启用 SeDebugPrivilege。
+ *
+ * 这不是"任意权限"——它给的是"绕过 ACL 打开任意进程/线程句柄"的能力：
+ * 有了它才能对其它会话、提升过的进程做 OpenProcess(PROCESS_ALL_ACCESS)、
+ * ReadProcessMemory / WriteProcessMemory。没有它，attach 普通程序之外
+ * 的目标基本都会 ACCESS_DENIED。
+ *
+ * 两个必须知道的限制：
+ *   - 管理员令牌里这项默认是 disabled 的，必须显式 AdjustTokenPrivileges；
+ *   - 受保护进程（PPL：lsass、反作弊、部分服务）即使启用也打不开。
+ */
+static void enable_debug_privilege(void)
+{
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(),
+                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+        return;
+
+    TOKEN_PRIVILEGES tp;
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &tp.Privileges[0].Luid))
+        AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), NULL, NULL);
+    /* AdjustTokenPrivileges 只要参数合法就返回 TRUE，
+       真正的结果要看 GetLastError == ERROR_NOT_ALL_ASSIGNED。 */
+
+    CloseHandle(token);
+}
+
 vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
 {
     if (!dbg || pid <= 0) return VD_ERR_INVAL;
+
+    enable_debug_privilege();
+
     if (!DebugActiveProcess((DWORD)pid)) return VD_ERR_SYSCALL;
+
+    /* attach 与 launch 的根本区别：调试器退出时不能连带杀死目标。
+       少了这一句，用户一 quit，正在跑的程序就没了。 */
+    DebugSetProcessKillOnExit(FALSE);
+
     dbg->process_id = (DWORD)pid;
     dbg->pid = pid;
     dbg->main_pid = pid;
+    dbg->attached = 1;
     vd_thread_common_init(dbg);
     dbg->h_process = OpenProcess(PROCESS_ALL_ACCESS, FALSE, (DWORD)pid);
+    if (!dbg->h_process) {
+        /* 权限不足时退一步：只读 + 可写内存 + 可挂起，够看和改变量 */
+        dbg->h_process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+                                     PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
+                                     PROCESS_SUSPEND_RESUME, FALSE, (DWORD)pid);
+    }
     dbg->running = 1;
     vd_wait(dbg);
     /* 附加后获取映像基址 */
@@ -206,6 +270,26 @@ vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
     if (dbg->h_process && VirtualQueryEx(dbg->h_process, NULL, &mbi, sizeof(mbi)))
         dbg->load_base = (unsigned long long)(ULONG_PTR)mbi.AllocationBase;
     vd_bp_activate_all(dbg);
+    return VD_OK;
+}
+
+vd_status_t vd_detach(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+
+    /* 顺序不能反：先把所有 INT3 换成原字节，再放手。否则目标恢复执行时
+       踩到自己"从没设过"的断点，直接以 EXCEPTION_BREAKPOINT 崩掉。 */
+    vd_bp_disable_all(dbg);
+
+    if (dbg->main_pid > 0)
+        DebugActiveProcessStop((DWORD)dbg->main_pid);
+
+    if (dbg->h_thread) { CloseHandle(dbg->h_thread); dbg->h_thread = NULL; }
+    if (dbg->h_process) { CloseHandle(dbg->h_process); dbg->h_process = NULL; }
+
+    dbg->running = 0;
+    dbg->attached = 0;
+    vd_thread_common_free(dbg);
     return VD_OK;
 }
 

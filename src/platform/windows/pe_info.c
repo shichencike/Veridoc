@@ -145,6 +145,22 @@ unsigned long vd_sym_lookup(const vd_debugger_t *dbg, const char *name)
     return 0;
 }
 
+int vd_sym_query(const vd_debugger_t *dbg, const char *name,
+                 unsigned long *addr, unsigned long *size, int *is_object)
+{
+    if (!dbg || !name) return -1;
+    for (int i = 0; i < dbg->symbol_count; ++i) {
+        const char *n = dbg->symbols[i].name;
+        const char *bare = n + (n[0] == '_' ? 1 : 0);
+        if (strcmp(n, name) != 0 && strcmp(bare, name) != 0) continue;
+        if (addr) *addr = dbg->symbols[i].value;
+        if (size) *size = dbg->symbols[i].size;
+        if (is_object) *is_object = 0;   /* PE 导出表只收函数 */
+        return 0;
+    }
+    return -1;
+}
+
 int vd_sym_by_addr(const vd_debugger_t *dbg, unsigned long rel, char *buf, size_t len)
 {
     unsigned long best = 0;
@@ -187,6 +203,12 @@ unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry)
 
 int vd_sym_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
 void vd_sym_free(vd_debugger_t *dbg) { (void)dbg; }
+int vd_sym_query(const vd_debugger_t *dbg, const char *name,
+                 unsigned long *addr, unsigned long *size, int *is_object)
+{
+    (void)dbg; (void)name; (void)addr; (void)size; (void)is_object;
+    return -1;
+}
 unsigned long vd_sym_lookup(const vd_debugger_t *dbg, const char *name) { (void)dbg; (void)name; return 0; }
 int vd_sym_by_addr(const vd_debugger_t *dbg, unsigned long rel, char *buf, size_t len) { (void)dbg; (void)rel; (void)buf; (void)len; return -1; }
 int vd_lines_load(vd_debugger_t *dbg) { (void)dbg; return -1; }

@@ -1,9 +1,0 @@
-
-load build-cmake/proj-test
-break calc_sum
-run
-continue
-where
-step
-where
-quit

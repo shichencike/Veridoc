@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg)
 {
@@ -52,4 +53,17 @@ unsigned long long vd_get_load_base(pid_t pid, const char *path)
     }
     fclose(fp);
     return lowest;
+}
+
+/* 读 /proc/<pid>/exe 的符号链接。attach 时先拿到映像路径，才能装载符号表，
+   否则附加之后只能看到一串裸地址。 */
+vd_status_t vd_process_image(pid_t pid, char *out, size_t out_len)
+{
+    if (!out || out_len < 2) return VD_ERR_INVAL;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/exe", (int)pid);
+    ssize_t n = readlink(p, out, out_len - 1);
+    if (n <= 0) { out[0] = '\0'; return VD_ERR_NOTFOUND; }
+    out[n] = '\0';
+    return VD_OK;
 }

@@ -27,6 +27,48 @@ static const vd_doc_t g_docs[] = {
         "veridoc> run"
     },
     {
+        "trace",
+        "把进程执行路径记录到文件",
+        "trace on <文件> | trace off",
+        "每停一次写一行：序号、相对时间(毫秒)、线程、事件、地址、函数与源码行。"
+        "run / continue / step / next / stepi / nexti / finish / attach 都会记录，"
+        "事后看文件就是一条完整的执行路径，可用于复现问题和定位崩溃前的最后几行。"
+        "每行写入后立即 flush，被调试进程崩溃也不会丢掉最后几条。"
+        "省略文件名时写入 veridoc-trace.log。",
+        "veridoc> trace on run.log\nveridoc> run\nveridoc> continue\nveridoc> trace off"
+    },
+    {
+        "source",
+        "从脚本重放调试命令",
+        "source <脚本文件>",
+        "逐行执行文件里的命令，执行前会回显。空行与 # 开头的注释被跳过，"
+        "遇到 quit 提前结束（只结束脚本，不会退出调试器）。"
+        "配合 trace 使用：trace 记录程序走过哪里，source 记录你敲了什么，"
+        "两者合起来就能完整复现一次调试过程。",
+        "veridoc> source fix-bug.vd"
+    },
+    {
+        "attach",
+        "附加到正在运行的进程",
+        "attach <pid>",
+        "接管一个已经启动的进程，不必从入口重新运行。会先按进程映像路径"
+        "（Linux: /proc/<pid>/exe；Windows: QueryFullProcessImageName）加载符号，"
+        "因此附加后同样能看函数名、源码行和变量。"
+        "Windows 下需要以管理员运行才能启用 SeDebugPrivilege，否则只能附加"
+        "同用户且未被保护的进程；受保护进程（PPL，如 lsass）即使管理员也打不开。"
+        "attach 的进程在调试器退出时只解除附加、不会被杀掉。",
+        "veridoc> attach 12345\nveridoc> where\nveridoc> p counter"
+    },
+    {
+        "detach",
+        "解除附加，放进程继续运行",
+        "detach",
+        "先把所有软件断点的原字节写回，再解除附加，目标进程继续独立运行。"
+        "若不写回原字节，进程恢复后会执行到 0xCC 而崩溃。"
+        "quit 时对 attach 接入的进程会自动执行同样的清理。",
+        "veridoc> detach"
+    },
+    {
         "break",
         "设置断点",
         "break <函数名|0x地址|文件:行号> [if <条件表达式>]",

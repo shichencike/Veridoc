@@ -202,6 +202,7 @@ struct vd_debugger {
     long long main_pid;      /* 进程主线程 ID（用于 /proc 查询、kill） */
     int running;
     int initialized;
+    int attached;            /* 1 = 由 attach 接入（退出时 detach 而非 kill） */
 
     /* 线程表（公共层管理；posix 顺序即创建顺序） */
     vd_thread_t *threads;
@@ -328,6 +329,11 @@ int  vd_sym_load(vd_debugger_t *dbg);
 void vd_sym_free(vd_debugger_t *dbg);
 unsigned long vd_sym_lookup(const vd_debugger_t *dbg, const char *name);
 int  vd_sym_by_addr(const vd_debugger_t *dbg, unsigned long rel, char *buf, size_t len);
+
+/* 按名字查符号的地址/大小/类别；is_object=1 表示数据对象（全局/静态变量）。
+ * 供 print / set 在 DWARF 作用域查找失败后回退使用。 */
+int vd_sym_query(const vd_debugger_t *dbg, const char *name,
+                 unsigned long *addr, unsigned long *size, int *is_object);
 int  vd_lines_load(vd_debugger_t *dbg);
 void vd_lines_free(vd_debugger_t *dbg);
 int  vd_line_by_addr(const vd_debugger_t *dbg, unsigned long rel,
@@ -358,6 +364,7 @@ unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg);
 
 /* ---- POSIX: PIE 基址（运行时地址，64 位）---- */
 unsigned long long vd_get_load_base(pid_t pid, const char *path);
+
 
 /* ---- POSIX: 信号处置查询（调试器在信号陷阱处重启程序时使用）----
  * 返回 0 = 默认动作（调试器需自行接管，否则进程会被该信号杀死），
