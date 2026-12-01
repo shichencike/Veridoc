@@ -45,6 +45,9 @@ static void print_status(const char *msg)
 /* 命令实现                                                            */
 /* ------------------------------------------------------------------ */
 
+static void print_location_header(void);
+static void cmd_list(const char *arg);
+
 static void cmd_load(const char *arg)
 {
     if (!arg || !*arg) { printf("用法: load <可执行文件>\n"); return; }
@@ -56,9 +59,7 @@ static void cmd_load(const char *arg)
 
 static void cmd_run(const char *arg)
 {
-    if (!vd_is_running(g_dbg) && vd_pid(g_dbg) < 0) {
-        /* 尚未启动 */
-    }
+    if (vd_is_running(g_dbg)) { print_error("程序仍在运行，请先 quit 再重新启动"); return; }
     char *args[64] = {0};
     int argc = 0;
     if (arg && *arg) {
@@ -72,9 +73,10 @@ static void cmd_run(const char *arg)
         vd_set_args(g_dbg, args);
         free(copy);
     }
-    if (vd_run(g_dbg) == VD_OK)
+    if (vd_run(g_dbg) == VD_OK) {
         print_status("程序已启动，停在入口处");
-    else
+        print_location_header();
+    } else
         print_error("启动失败（是否已 load？）");
 }
 
@@ -374,49 +376,56 @@ static void cmd_continue(void)
         printf(COLOR_RED "✗ " COLOR_RESET "捕获到信号 " COLOR_BOLD "%s" COLOR_RESET
                " (%d)，程序已停在信号现场。\n", vd_signal_name(caught), caught);
     printf("已停止。输入 " COLOR_CYAN "where" COLOR_RESET " 查看位置。\n");
+    print_location_header();
 }
 
 static void cmd_step(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
-    if (vd_step(g_dbg) == VD_OK)
+    if (vd_step(g_dbg) == VD_OK) {
         printf("单步完成（下一行）。\n");
-    else
+        print_location_header();
+    } else
         print_error("单步失败");
 }
 
 static void cmd_next(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
-    if (vd_next(g_dbg) == VD_OK)
+    if (vd_next(g_dbg) == VD_OK) {
         printf("单步（跳过调用，下一行）完成。\n");
-    else
+        print_location_header();
+    } else
         print_error("单步失败");
 }
 
 static void cmd_stepi(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
-    if (vd_stepi(g_dbg) == VD_OK)
+    if (vd_stepi(g_dbg) == VD_OK) {
         printf("指令级单步完成。\n");
-    else
+        print_location_header();
+    } else
         print_error("指令级单步失败");
 }
 
 static void cmd_nexti(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
-    if (vd_nexti(g_dbg) == VD_OK)
+    if (vd_nexti(g_dbg) == VD_OK) {
         printf("指令级单步（跳过调用）完成。\n");
-    else
+        print_location_header();
+    } else
         print_error("指令级单步失败");
 }
 
 static void cmd_finish(void)
 {
     if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
-    if (vd_finish(g_dbg) == VD_OK)
+    if (vd_finish(g_dbg) == VD_OK) {
         printf("已运行到函数返回。\n");
+        print_location_header();
+    }
     else
         print_error("finish 失败");
 }
@@ -500,6 +509,23 @@ static void cmd_regs(void)
         printf("  " COLOR_YELLOW "%-4s" COLOR_RESET " = 0x%-16llx", names[i], vals[i]);
     }
     printf("\n");
+}
+
+/* 打印单行位置摘要：函数 + 源码行 + 当前行内容（有则带上） */
+static void print_location_header(void)
+{
+    vd_regs_t regs;
+    if (vd_get_regs(g_dbg, &regs) != VD_OK) return;
+
+    char func[256] = {0};
+    if (vd_addr_to_func(g_dbg, regs.rip, func, sizeof(func)) != VD_OK)
+        snprintf(func, sizeof(func), "??");
+    char file[512] = {0};
+    int line = 0;
+    if (vd_addr_to_line(g_dbg, regs.rip, file, sizeof(file), &line) == VD_OK && line > 0)
+        printf(COLOR_CYAN "%s" COLOR_RESET " at %s:%d\n", func, file, line);
+    else
+        printf(COLOR_CYAN "%s" COLOR_RESET " at 0x%llx\n", func, regs.rip);
 }
 
 static void cmd_list(const char *arg)
@@ -699,6 +725,17 @@ static void cmd_where(void)
     int line = 0;
     if (vd_addr_to_line(g_dbg, regs.rip, file, sizeof(file), &line) == VD_OK)
         printf("源码: %s:%d\n", file, line);
+
+    /* 把当前行源码一并给出：多数时候用户想看的正是“停在哪一行、那行写了什么” */
+    printf("\n");
+    cmd_list(NULL);
+
+    int caught = vd_caught_signal(g_dbg);
+    if (caught > 0)
+        printf("\n提示: 停在信号现场（%s，编号 %d），可 " COLOR_CYAN "backtrace" COLOR_RESET
+               " 看调用栈；\n      " COLOR_CYAN "continue" COLOR_RESET
+               " 会把该信号交还给程序——有处理器则进入处理器，无处理器则按默认动作终止。\n",
+               vd_signal_name(caught), caught);
 }
 
 /* ------------------------------------------------------------------ */

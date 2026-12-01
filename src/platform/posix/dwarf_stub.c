@@ -26,6 +26,7 @@ unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry)
     (void)dbg;
     return entry;
 }
+const char *vd_comp_dir(void) { return NULL; }
 
 int  vd_vars_load(vd_debugger_t *dbg) { (void)dbg; return -1; }
 void vd_vars_free(vd_debugger_t *dbg) { (void)dbg; }

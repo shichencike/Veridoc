@@ -373,6 +373,48 @@ OUT=$(printf 'break main\nrun\ncontinue\nnext\nnext\nnexti\nnexti\nnexti\nnexti\
 check "nexti 遇 call 跳过函数体" "$OUT" "函数: main"
 check "nexti 停在调用之后的行" "$OUT" "demo.c:16"
 
+
+echo ""
+echo "[测试 28] 信号语义：有处理器时继续后处理器照常执行"
+
+gcc -g -O0 -o build-cmake/signal-test tests/fixtures/signal_demo.c || exit 1
+
+OUT=$(printf 'load build-cmake/signal-test\nbreak on_alarm\nrun\ncontinue\ncontinue\ncontinue\nquit\n' | timeout 20 ./veridoc 2>&1)
+check "信号停止被上报一次" "$OUT" "已停止"
+check "信号停止位置在处理器入口" "$OUT" "on_alarm at .*signal_demo.c:23"
+check "继续后处理器执行（total=100）" "$OUT" "total=100"
+
+OUT=$(printf 'load build-cmake/signal-test\nrun --crash\ncontinue\ncontinue\nquit\n' | timeout 20 ./veridoc 2>&1)
+check "程序带参数运行（--crash）" "$OUT" "程序已启动"
+
+echo ""
+echo "[测试 29] 非 PIE（-no-pie）可执行文件"
+
+gcc -g -O0 -no-pie -o build-cmake/nopie-test tests/fixtures/signal_demo.c || exit 1
+
+OUT=$(printf 'break main\nrun\ncontinue\nwhere\nquit\n' | timeout 20 ./veridoc build-cmake/nopie-test 2>&1)
+check "非 PIE 断点命中 main" "$OUT" "函数: main"
+check "非 PIE 断点地址落在程序自身映射（0x4xxxxx）" "$OUT" "当前位置: 0x4"
+
+echo ""
+echo "[测试 30] 多目录工程（相对路径源码）"
+
+gcc -g -O0 -I tests/fixtures/proj/include -o build-cmake/proj-test \
+    tests/fixtures/proj/src/main.c tests/fixtures/proj/src/calc.c || exit 1
+
+OUT=$(printf 'load build-cmake/proj-test\nbreak calc_sum\nrun\ncontinue\nwhere\nquit\n' | timeout 20 ./veridoc 2>&1)
+check "跨目录断点命中" "$OUT" "calc_sum at .*calc.c:10"
+
+OUT=$(cd /tmp && printf 'break calc_sum\nrun\ncontinue\nlist\nquit\n' | timeout 20 "$OLDPWD/veridoc" "$OLDPWD/build-cmake/proj-test" 2>&1)
+check "从其它工作目录 list 也能找到相对路径源码" "$OUT" "calc.c:5-14"
+check "相对路径源码显示当前行" "$OUT" "=> 10"
+
+echo ""
+echo "[测试 31] 停止后直接给出位置与源码行"
+
+OUT=$(printf 'break calc_square\nrun\ncontinue\nquit\n' | timeout 20 ./veridoc build-cmake/proj-test 2>&1)
+check "continue 后打印函数与行号" "$OUT" "calc_square at .*calc.c"
+
 echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"

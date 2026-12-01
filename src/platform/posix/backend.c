@@ -152,6 +152,15 @@ vd_status_t vd_load(vd_debugger_t *dbg, const char *path)
 {
     if (!dbg || !path) return VD_ERR_INVAL;
 
+    /* 进程已退出（或已销毁）后重新 load：清掉上一轮的线程表，否则主线程
+       无法以编号 1 重新入表，后续 thread / info threads 全部错乱。 */
+    if (!dbg->running) {
+        vd_thread_common_free(dbg);
+        dbg->pid = -1;
+        dbg->cur_thread = -1;
+        dbg->stop_signal = 0;
+    }
+
     free(dbg->path);
     dbg->path = vd_path_absolute(path);
 
@@ -248,8 +257,10 @@ vd_status_t vd_run(vd_debugger_t *dbg)
     if (ptrace(PTRACE_CONT, pid, NULL, NULL) < 0) return VD_ERR_SYSCALL;
     if (vd_wait(dbg) < 0) return VD_ERR_SYSCALL;
 
-    /* 进程已 exec：计算 PIE 基址并激活断点 */
-    dbg->load_base = vd_get_load_base(pid, dbg->path);
+    /* 进程已 exec：计算 PIE 基址并激活断点。
+       非 PIE（ET_EXEC）的符号与 DWARF 地址就是绝对地址，基址取 0，
+       否则断点会被算到 ld.so / 栈等映射区里去。 */
+    dbg->load_base = dbg->elf_pie ? vd_get_load_base(pid, dbg->path) : 0;
     vd_bp_activate_all(dbg);
     return VD_OK;
 }
@@ -300,6 +311,11 @@ vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
 /*
  * 暂停除 keep 之外仍在运行的线程。进入单步/读寄存器前调用，避免其它线程
  * 在观察窗口内继续改写内存。最多等待约 500ms，超时则保留其运行状态。
+ *
+ * SIGSTOP 只用来"冻结"，绝不原样转发给目标线程——那会形成作业控制式
+ * 组停止，之后继续时 SIGSTOP 会在各线程间反复上报，表现为"继续后总是
+ * 停在同一处"。冻结成功后队列里只留下它的陷阱报告，由 vd_wait /
+ * wait_focus 识别并吞掉。
  */
 static void stop_other_threads(vd_debugger_t *dbg, long long keep)
 {
@@ -332,7 +348,7 @@ static void stop_other_threads(vd_debugger_t *dbg, long long keep)
                 t->stop_signal = SIGTRAP;
                 break;
             }
-            ptrace(PTRACE_CONT, (pid_t)t->tid, NULL, (void *)(long)sg);
+            ptrace(PTRACE_CONT, (pid_t)t->tid, NULL, NULL);
         }
     }
 }
@@ -424,6 +440,7 @@ int vd_wait(vd_debugger_t *dbg)
         dbg->threads[ti].stop_signal = sig;
         dbg->stop_signal = sig;
         dbg->catch_hit_signal = 0;
+        dbg->signal_reported = 0;
         vd_frame_reset(dbg);   /* 焦点换了线程，旧栈帧缓存必须失效 */
 
         vd_regs_t regs;
@@ -439,6 +456,15 @@ int vd_wait(vd_debugger_t *dbg)
             vd_catch_common_has(dbg, dbg->stop_signal)) {
             vd_catch_common_hit(dbg, dbg->stop_signal);
             dbg->catch_hit_signal = dbg->stop_signal;
+            vd_frame_reset(dbg);
+            return dbg->stop_signal;
+        }
+
+        /* 非捕获的普通信号：按"信号陷阱"语义只上报一次，继续时再交还给
+           程序（有处理器则进入处理器，无处理器则按默认动作）。 */
+        if (dbg->stop_signal != SIGTRAP && dbg->stop_signal != SIGSTOP &&
+            dbg->stop_signal != SIGCONT) {
+            dbg->signal_reported = 1;
             vd_frame_reset(dbg);
             return dbg->stop_signal;
         }
@@ -557,7 +583,8 @@ static int wait_focus(vd_debugger_t *dbg, int singlestep)
                    (pid_t)focus, NULL, NULL);
             continue;
         }
-        dbg->stop_signal = sig;   /* 真正的信号（如 SIGSEGV）：交给上层 */
+        /* 真正的信号（如 SIGSEGV）：如实上报，焦点线程保持停止。 */
+        dbg->stop_signal = sig;
         return 0;
     }
     return -1;
@@ -683,7 +710,21 @@ vd_status_t vd_continue(vd_debugger_t *dbg)
     for (int i = 0; i < dbg->thread_count; ++i) {
         vd_thread_t *t = &dbg->threads[i];
         if (!t->stopped) continue;
-        if (ptrace(PTRACE_CONT, (pid_t)t->tid, NULL, NULL) < 0) continue;
+
+        /* 用户看到的信号停止：继续时把该信号交还给进程。
+           已装处理器的信号（trap 阶段被丢弃）与用户显式选择放行的默认动作
+           信号都在这里真正投递；其余内部停止一律以 0 继续。 */
+        int deliver = 0;
+        long long tid = t->tid;
+        int sig = t->stop_signal;
+        if (tid == dbg->pid && dbg->signal_reported && sig > 0) {
+            int kind = vd_sig_is_handled((pid_t)tid, sig);
+            if (kind == 1 || kind == 2 || dbg->catch_hit_signal == sig) deliver = sig;
+        }
+
+        if (deliver) dbg->pid = tid;   /* 焦点保持在投递信号的线程上 */
+        if (ptrace(PTRACE_CONT, (pid_t)tid, NULL, (void *)(long)deliver) < 0) continue;
+        if (deliver) dbg->signal_reported = 0;
         t->stopped = 0;
         t->stop_signal = 0;
     }

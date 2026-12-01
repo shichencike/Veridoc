@@ -9,7 +9,9 @@
  */
 #include "internal.h"
 
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg)
@@ -25,16 +27,25 @@ unsigned long long vd_get_load_base(pid_t pid, const char *path)
     FILE *fp = fopen(maps_path, "r");
     if (!fp) return 0;
 
-    const char *base = strrchr(path, '/');
-    base = base ? base + 1 : path;
+    /* 用完整路径匹配。只比文件名会误中：PIE 程序启动时 ld.so / libc 的映射
+       行里同样会出现同名（甚至同路径）条目，取最低地址就会得到 0x7f... 这种
+       栈区基址，断点和源码定位全部错位。 */
+    char real[PATH_MAX];
+    const char *want = path;
+    if (realpath(path, real)) want = real;
 
     unsigned long long lowest = 0;
-    char line[512];
+    char line[1024];
     while (fgets(line, sizeof(line), fp)) {
-        /* 匹配属于该可执行文件的映射（路径以程序名结尾，可带 " (deleted)"） */
-        const char *p = strstr(line, base);
-        if (!p) continue;
-        /* 确保匹配的是文件名字段而非其他位置：跳过权限字段后应能找到 */
+        char *arrow = strchr(line, '/');
+        if (!arrow) continue;
+        char *end = strstr(arrow, " (deleted)");
+        if (end) *end = '\0';
+        else {
+            size_t n = strlen(arrow);
+            if (n && arrow[n - 1] == '\n') arrow[n - 1] = '\0';
+        }
+        if (strcmp(arrow, want) != 0 && strcmp(arrow, path) != 0) continue;
         unsigned long long start;
         if (sscanf(line, "%llx-", &start) != 1) continue;
         if (lowest == 0 || start < lowest) lowest = start;

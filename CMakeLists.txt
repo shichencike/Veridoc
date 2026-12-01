@@ -95,6 +95,7 @@ else()
         src/platform/posix/backend.c
         src/platform/posix/elf_info.c
         src/platform/posix/pie.c
+        src/platform/posix/siginfo.c
     )
     if(ELF_LIBRARY)
         list(APPEND VD_PLATFORM_DEPS ${ELF_LIBRARY})

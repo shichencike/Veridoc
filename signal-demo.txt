@@ -1,0 +1,31 @@
+Veridoc 0.2.0 - 输入 help 查看命令，quit 退出
+
+veridoc> load build-cmake/signal-test
+✓ 已加载
+veridoc> break on_alarm
+✓ 断点已设置: on_alarm
+veridoc> run
+✓ 程序已启动，停在入口处
+?? at /workspace/tests/fixtures/signal_demo.c:46
+veridoc> where
+当前位置: 0x7fd6fd33b540
+源码: /workspace/tests/fixtures/signal_demo.c:46
+
+/workspace/tests/fixtures/signal_demo.c:41-46
+   41	    printf("total=%ld\n", total);
+   42	
+   43	    if (argc > 1 && strcmp(argv[1], "--crash") == 0)
+   44	        raise_segv();
+   45	    return 0;
+=> 46	}
+veridoc> continue
+已停止。输入 where 查看位置。
+?? at /workspace/tests/fixtures/signal_demo.c:46
+veridoc> continue
+已停止。输入 where 查看位置。
+on_alarm at /workspace/tests/fixtures/signal_demo.c:23
+veridoc> continue
+total=100
+程序已退出。
+veridoc> quit
+

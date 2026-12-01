@@ -245,6 +245,7 @@ struct vd_debugger {
     int stop_signal;
     unsigned long long stop_addr;
     int catch_hit_signal;    /* >0 表示本次停止由该信号捕获点触发 */
+    int signal_reported;     /* 1 = 该信号已向用户报告过，继续时原样转发 */
 
     /* 源码列表翻页状态（list 命令用） */
     char *list_file;         /* 上次列出的文件路径 */
@@ -260,6 +261,7 @@ struct vd_debugger {
 
     /* 运行时加载基址（POSIX: PIE 基址；Windows: PE 映像基址），必须 64 位 */
     unsigned long long load_base;
+    int elf_pie;             /* 1 = PIE（ET_DYN），符号/DWARF 地址需加基址 */
 
 #ifdef VD_WINDOWS
     HANDLE h_process;        /* 被调试进程句柄 */
@@ -340,6 +342,11 @@ void vd_source_free(char **lines, int count);
 int  vd_source_readable(const char *path);
 /* 函数入口 -> 函数体第一行（跳过 prologue），无调试信息时返回入口本身 */
 unsigned long vd_prologue_end(const vd_debugger_t *dbg, unsigned long entry);
+/* 规范化源码路径：相对路径按 DW_AT_comp_dir 补全，再退化为"按文件名在行号表中反查" */
+void vd_source_resolve(const vd_debugger_t *dbg, const char *in,
+                       char *out, size_t out_len);
+/* DWARF 编译目录（DW_AT_comp_dir）；无调试信息返回 NULL */
+const char *vd_comp_dir(void);
 
 /* ---- DWARF 变量描述后端（ELF / PE 内嵌 DWARF，共用 libdwarf）---- */
 int  vd_vars_load(vd_debugger_t *dbg);
@@ -351,6 +358,12 @@ unsigned long long vd_dwarf_addr_base(const vd_debugger_t *dbg);
 
 /* ---- POSIX: PIE 基址（运行时地址，64 位）---- */
 unsigned long long vd_get_load_base(pid_t pid, const char *path);
+
+/* ---- POSIX: 信号处置查询（调试器在信号陷阱处重启程序时使用）----
+ * 返回 0 = 默认动作（调试器需自行接管，否则进程会被该信号杀死），
+ *      1 = 用户装了处理器（丢弃陷阱即可，恢复执行后内核会重新投递），
+ *      2 = 显式忽略，负数 = 查询失败。 */
+int vd_sig_is_handled(pid_t pid, int signo);
 
 /* ---- DWARF 变量求值（公共层 var_eval.c）---- */
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out);

@@ -108,7 +108,9 @@ static const vd_doc_t g_docs[] = {
         "当被调试进程收到指定信号时停下，便于在崩溃现场检查调用栈与变量。"
         "信号名大小写不敏感，可省略 SIG 前缀（如 catch SIGSEGV、catch segv、catch 11）。"
         "常见：SIGSEGV(11) 非法内存访问、SIGFPE(8) 算术异常、SIGABRT(6) 异常终止。"
-        "SIGTRAP 由断点机制专用，不可捕获。",
+        "SIGTRAP 由断点机制专用，不可捕获。"
+        "注意：没有设置捕获点时，信号同样会先让程序停下并报告位置（信号第一次到达"
+        "调试器时必然暴露），只是不会计入 info catch 的命中次数。",
         "veridoc> catch SIGSEGV\nveridoc> run\nveridoc> backtrace"
     },
     {
@@ -123,7 +125,10 @@ static const vd_doc_t g_docs[] = {
         "继续运行到下一个断点或程序结束",
         "continue",
         "让被调试进程继续执行。若当前停在断点处，会先单步越过该断点再继续，"
-        "以避免重复命中。",
+        "以避免重复命中。"
+        "若当前停在信号现场：装了处理器的信号（如 raise(SIGALRM) 触发的 SIGALRM）"
+        "会被交还给程序，继续后处理器照常运行；没有处理器的信号（如 SIGSEGV）"
+        "继续后按默认动作终止进程，因此请先 backtrace / print 看清现场。",
         "veridoc> continue"
     },
     {
@@ -340,5 +345,16 @@ void vd_doc_show(const char *name)
     printf("摘要: %s\n", d->summary);
     printf("用法: %s\n", d->usage);
     printf("\n说明:\n  %s\n", d->desc);
-    printf("\n示例:\n  %s\n\n", d->example);
+
+    /* 示例里用 \n 分隔多条命令，逐行缩进输出（直接打印会把转义显示出来） */
+    printf("\n示例:\n");
+    const char *p = d->example;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        int len = nl ? (int)(nl - p) : (int)strlen(p);
+        printf("  %.*s\n", len, p);
+        if (!nl) break;
+        p = nl + 1;
+    }
+    printf("\n");
 }

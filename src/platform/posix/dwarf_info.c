@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <libdwarf/libdwarf.h>
+#include <libdwarf/dwarf.h>
 #include <unistd.h>
 
 static int cmp_line(const void *a, const void *b)
@@ -16,6 +17,28 @@ static int cmp_line(const void *a, const void *b)
     if (la->addr < lb->addr) return -1;
     if (la->addr > lb->addr) return 1;
     return 0;
+}
+
+/* 第一个编译单元的 DW_AT_comp_dir（编译目录），供相对源码路径补全 */
+static char g_comp_dir[512];
+
+const char *vd_comp_dir(void)
+{
+    return g_comp_dir[0] ? g_comp_dir : NULL;
+}
+
+static void read_comp_dir(Dwarf_Debug dw, Dwarf_Die cu_die)
+{
+    if (g_comp_dir[0]) return;   /* 多 CU 时沿用第一个；编译器通常一致 */
+    Dwarf_Attribute attr = 0;
+    Dwarf_Error err = 0;
+    char *str = NULL;
+    if (dwarf_attr(cu_die, DW_AT_comp_dir, &attr, &err) != DW_DLV_OK) return;
+    if (dwarf_formstring(attr, &str, &err) == DW_DLV_OK && str) {
+        snprintf(g_comp_dir, sizeof(g_comp_dir), "%s", str);
+        dwarf_dealloc(dw, str, DW_DLA_STRING);
+    }
+    dwarf_dealloc(dw, attr, DW_DLA_ATTR);
 }
 
 static void add_line(vd_debugger_t *dbg, unsigned long addr, const char *file, int line)
@@ -39,6 +62,8 @@ int vd_lines_load(vd_debugger_t *dbg)
     int fd = open(dbg->path, O_RDONLY);
     if (fd < 0) return -1;
 
+    g_comp_dir[0] = '\0';
+
     Dwarf_Debug dw;
     Dwarf_Error err = 0;
     if (dwarf_init(fd, DW_DLC_READ, NULL, NULL, &dw, &err) != DW_DLV_OK) {
@@ -52,6 +77,7 @@ int vd_lines_load(vd_debugger_t *dbg)
                                   &next_cu, &err) == DW_DLV_OK) {
         Dwarf_Die cu_die = 0;
         if (dwarf_siblingof(dw, NULL, &cu_die, &err) != DW_DLV_OK) continue;
+        read_comp_dir(dw, cu_die);
 
         Dwarf_Line *linebuf = NULL;
         Dwarf_Signed linecount = 0;

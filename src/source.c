@@ -125,6 +125,75 @@ int vd_source_readable(const char *path)
     return 1;
 }
 
+/*
+ * 规范化源码路径。DWARF 里的 DW_AT_name 常常是相对路径（"../lib/x.c" 或
+ * "src/x.c"），直接 fopen 会因当前工作目录不同而失败。依次尝试：
+ *   1. 原样（绝对路径或恰好在 cwd 下）
+ *   2. DW_AT_comp_dir + 相对路径
+ *   3. 行号表中与所给路径"后缀相同"的条目（文件名 + 若干级父目录）
+ */
+void vd_source_resolve(const vd_debugger_t *dbg, const char *in,
+                       char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+    if (!in || !*in) return;
+
+    if (vd_source_readable(in)) {
+        snprintf(out, out_len, "%s", in);
+        return;
+    }
+
+#ifndef VD_WINDOWS
+    if (in[0] != '/') {
+        const char *dir = vd_comp_dir();
+        char joined[1024];
+        if (dir && *dir) {
+            snprintf(joined, sizeof(joined), "%s/%s", dir, in);
+            if (vd_source_readable(joined)) {
+                snprintf(out, out_len, "%s", joined);
+                return;
+            }
+        }
+    }
+#else
+    (void)0;   /* Windows：源码路径由 PE/DWARF 给出，暂不做编译目录补全 */
+#endif
+
+    if (!dbg) { snprintf(out, out_len, "%s", in); return; }
+
+    /* 后缀匹配：从行号表里找文件名相同的条目，再逐级比对父目录 */
+    const char *base = strrchr(in, '/');
+    base = base ? base + 1 : in;
+    const char *best = NULL;
+    int best_score = -1;
+    for (int i = 0; i < dbg->line_count; ++i) {
+        const char *cand = dbg->lines[i].file;
+        const char *cb = strrchr(cand, '/');
+        cb = cb ? cb + 1 : cand;
+        if (strcmp(cb, base) != 0) continue;
+        if (!vd_source_readable(cand)) continue;
+
+        /* 计算公共后缀段数 */
+        const char *a = in + strlen(in);
+        const char *b = cand + strlen(cand);
+        int score = 0;
+        while (a > in && b > cand) {
+            const char *as = a, *bs = b;
+            while (as > in && as[-1] != '/') --as;
+            while (bs > cand && bs[-1] != '/') --bs;
+            size_t alen = (size_t)(a - as), blen = (size_t)(b - bs);
+            if (alen != blen || strncmp(as, bs, alen) != 0) break;
+            ++score;
+            a = as - 1;
+            b = bs - 1;
+            if (a < in || b < cand) break;
+        }
+        if (score > best_score) { best_score = score; best = cand; }
+    }
+    snprintf(out, out_len, "%s", best ? best : in);
+}
+
 /* ------------------------------------------------------------------ */
 /* list 命令：源码定位与渲染                                            */
 /* ------------------------------------------------------------------ */
@@ -190,8 +259,10 @@ vd_status_t vd_list_source(vd_debugger_t *dbg, const char *spec, char **out)
         vd_regs_t regs;
         if (vd_get_regs(dbg, &regs) != VD_OK) return VD_ERR_STATE;
         int ln = 0;
-        if (vd_addr_to_line(dbg, regs.rip, file, sizeof(file), &ln) != VD_OK || ln <= 0)
+        char raw[512] = {0};
+        if (vd_addr_to_line(dbg, regs.rip, raw, sizeof(raw), &ln) != VD_OK || ln <= 0)
             return VD_ERR_NOTFOUND;
+        vd_source_resolve(dbg, raw, file, sizeof(file));
         center = ln;
     } else if (strcmp(spec, "+") == 0 || strcmp(spec, "-") == 0) {
         /* 翻页：基于上次位置 */
@@ -208,19 +279,12 @@ vd_status_t vd_list_source(vd_debugger_t *dbg, const char *spec, char **out)
         file[flen] = '\0';
         center = atoi(colon + 1);
         if (center <= 0) return VD_ERR_PARSE;
-        /* 检查文件可读，若不行则尝试用行号表里同名后缀匹配的路径 */
-        if (!vd_source_readable(file)) {
-            const char *base = strrchr(file, '/');
-            base = base ? base + 1 : file;
-            int found = 0;
-            for (int i = 0; i < dbg->line_count && !found; ++i) {
-                const char *lf = vpath_basename(dbg->lines[i].file);
-                if (lf && strcmp(lf, base) == 0 && vd_source_readable(dbg->lines[i].file)) {
-                    snprintf(file, sizeof(file), "%s", dbg->lines[i].file);
-                    found = 1;
-                }
-            }
-            if (!found) return VD_ERR_NOTFOUND;
+        /* 相对路径按 DW_AT_comp_dir 补全；仍不可读则按文件名在行号表反查 */
+        {
+            char resolved[512];
+            vd_source_resolve(dbg, file, resolved, sizeof(resolved));
+            if (!vd_source_readable(resolved)) return VD_ERR_NOTFOUND;
+            snprintf(file, sizeof(file), "%s", resolved);
         }
     } else if (isdigit((unsigned char)spec[0])) {
         /* 纯行号：沿用上次的文件，否则用当前停止位置的文件 */
@@ -231,16 +295,19 @@ vd_status_t vd_list_source(vd_debugger_t *dbg, const char *spec, char **out)
         else {
             vd_regs_t regs;
             int ln = 0;
+            char raw[512] = {0};
             if (vd_get_regs(dbg, &regs) == VD_OK &&
-                vd_addr_to_line(dbg, regs.rip, file, sizeof(file), &ln) == VD_OK && ln > 0) {
-                /* 已取得当前文件 */
+                vd_addr_to_line(dbg, regs.rip, raw, sizeof(raw), &ln) == VD_OK && ln > 0) {
+                vd_source_resolve(dbg, raw, file, sizeof(file));
             } else return VD_ERR_STATE;
         }
     } else {
         /* 函数名 */
         int ln = 0;
-        if (func_first_line(dbg, spec, file, sizeof(file), &ln) != 0)
+        char raw[512] = {0};
+        if (func_first_line(dbg, spec, raw, sizeof(raw), &ln) != 0)
             return VD_ERR_NOTFOUND;
+        vd_source_resolve(dbg, raw, file, sizeof(file));
         center = ln;
     }
 
@@ -261,9 +328,9 @@ vd_status_t vd_list_source(vd_debugger_t *dbg, const char *spec, char **out)
         char cf[512] = {0};
         int ln = 0;
         if (vd_is_running(dbg) && vd_get_regs(dbg, &regs) == VD_OK &&
-            vd_addr_to_line(dbg, regs.rip, cf, sizeof(cf), &ln) == VD_OK && ln > 0 &&
-            strcmp(cf, file) == 0)
-            cur_line = ln;
+            vd_addr_to_line(dbg, regs.rip, cf, sizeof(cf), &ln) == VD_OK && ln > 0) {
+            if (strcmp(vpath_basename(cf), vpath_basename(file)) == 0) cur_line = ln;
+        }
     }
 
     char **lines = NULL;

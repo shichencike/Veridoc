@@ -32,6 +32,11 @@ int vd_sym_load(vd_debugger_t *dbg)
     Elf64_Ehdr *ehdr = elf64_getehdr(elf);
     if (!ehdr) { elf_end(elf); close(fd); return -1; }
 
+    /* ET_DYN 才是位置无关的：符号值与 DWARF 地址都是相对基址的偏移。
+       ET_EXEC（如各发行版常见的 -no-pie 构建）里它们是绝对虚拟地址，
+       再加映射基址会把断点算到内存映射区的深处。 */
+    dbg->elf_pie = (ehdr->e_type == ET_DYN) ? 1 : 0;
+
     /* 遍历所有 section，寻找符号表 */
     size_t shstrndx;
     if (elf_getshdrstrndx(elf, &shstrndx) < 0) {
