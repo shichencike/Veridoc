@@ -14,7 +14,10 @@ runs:
         if [ -f "$PREFIX/include/libdwarf/libdwarf.h" ] && [ -f "$PREFIX/lib/libdwarf.a" ]; then
           echo "libdwarf 20210528 已存在，跳过构建"
         else
-          echo "克隆并构建 libdwarf 20210528..."
+          echo "安装 autotools 并构建 libdwarf 20210528..."
+          sudo apt-get update >/dev/null
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool >/dev/null
           rm -rf "$RUNNER_TEMP/libdwarf-code"
           git clone --quiet --depth 1 --branch 20210528 \
             https://github.com/davea42/libdwarf-code.git "$RUNNER_TEMP/libdwarf-code"

@@ -129,6 +129,7 @@ jobs:
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-make
             mingw-w64-x86_64-capstone
 
       - name: 构建（基础配置，不启用 PE DWARF）

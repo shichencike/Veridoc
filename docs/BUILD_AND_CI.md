@@ -1,6 +1,6 @@
 # Veridoc 构建、CI 与发布指南
 
-> 版本 0.2.1 · 最终归档版<br>
+> 版本 0.2.2 · 最终归档版<br>
 > 本文只讲“怎么把它编出来、测出来、发出去”。设计原理见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
@@ -171,11 +171,11 @@ bash run.sh
 [K64] PE 映像基址=0x0000000000400000 ImageBase=0x00400000
 [K64] 导出符号数=3
 [K64] vd_version 地址=0x0000000000402ce0
-[K64] veridoc 版本 = 0.2.1
+[K64] veridoc 版本 = 0.2.2
 [K64] 完成
 ```
 
-`veridoc 版本 = 0.2.1` 是真实的 PE 代码在长模式下跑出来并返回的字符串，不是硬编码。它同时证明 PE 头解析、节展开、导出表、导入桩、32→64 切换和跨映像调用都正确。
+`veridoc 版本 = 0.2.2` 是真实的 PE 代码在长模式下跑出来并返回的字符串，不是硬编码。它同时证明 PE 头解析、节展开、导出表、导入桩、32→64 切换和跨映像调用都正确。
 
 导出只留 3 个是有意的：导出表越小，越能确认加载器是在“按名字查表”，而不是碰巧扫到一段能跑的代码。
 
@@ -199,8 +199,8 @@ bash run.sh
 ### 7.2 打标签触发 Release
 
 ```bash
-git tag -a v0.2.1 -m "Veridoc 0.2.1 final"
-git push origin v0.2.1
+git tag -a v0.2.2 -m "Veridoc 0.2.2 final"
+git push origin v0.2.2
 ```
 
 `.github/workflows/release.yml` 会：
@@ -209,7 +209,7 @@ git push origin v0.2.1
 2. 交叉编译 Windows x64 二进制；
 3. 创建 GitHub Release，上传 `veridoc-linux-x86_64` 与 `veridoc-windows-x86_64.exe`，并自动生成 Release Notes。
 
-归档版已经带有 `v0.2.1` 标签。
+归档版已经带有 `v0.2.2` 标签。
 
 ---
 
