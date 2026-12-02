@@ -1,6 +1,6 @@
 # Windows 注入与函数调用深度指南
 
-> 版本 0.2.0 · 最终归档版  
+> 版本 0.2.1 · 最终归档版<br>
 > 本文是 [ARCHITECTURE.md](ARCHITECTURE.md) §9–§10 的展开：为什么做、怎么做、哪里会崩、怎么验。
 
 ---
@@ -299,7 +299,7 @@ VD_INJECT_TRACE=1 VD_INJECT_DEBUG=1 veridoc
 - 导出表按名字查询；
 - 导入桩；
 - 32→64 位模式切换；
-- 跨映像函数调用（真实 PE 代码返回 `"veridoc 版本 = 0.2.0"`）。
+- 跨映像函数调用（真实 PE 代码返回 `"veridoc 版本 = 0.2.1"`）。
 
 它**不验证**：DLL 注入、`vd_create()`（依赖 CRT 初始化）、Win32 Debug API 事件循环。
 

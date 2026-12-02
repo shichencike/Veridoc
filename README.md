@@ -3,7 +3,7 @@
 [![CI](https://github.com/shichencike/Veridoc/actions/workflows/ci.yml/badge.svg)](https://github.com/shichencike/Veridoc/actions/workflows/ci.yml)
 
 > 更符合人类的原生调试器，文档更精确。<br>
-> **状态：已归档（v0.2.0）**。代码、文档、测试冻结在同一快照，详见 [归档说明](docs/ARCHIVE_NOTICE.md)。
+> **状态：已归档（v0.2.1）**。代码、文档、测试冻结在同一快照，详见 [归档说明](docs/ARCHIVE_NOTICE.md)。
 
 Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调试器**：
 
@@ -262,8 +262,10 @@ GitHub Actions 在每次推送到 `main` 和 PR 时自动运行五条验证线�
 | `linux-full` | 完整依赖构建 + 209 项端到端测试 |
 | `linux-minimal` | 无 DWARF 精简构建 + 冒烟测试（Termux 同类路径） |
 | `windows-cross` | MinGW 交叉编译 Win32 Debug API 后端 |
-| `windows-native` | MSYS2 原生构建（启用 PE DWARF）+ 基础验证 |
+| `windows-native` | MSYS2 原生构建（基础配置，未启用 PE DWARF）+ 基础验证 |
 | `pe-dwarf` | MinGW PE 内嵌 DWARF 变量解码与 RVA 归一化 |
+
+> Linux 侧 CI 固定从源码构建 libdwarf **20210528**：新版 libdwarf 已移除项目使用的 `dwarf_init` / `Dwarf_Locdesc` 等传统接口。MSYS2 MINGW64 当前没有 libdwarf 包，Windows 原生线只验证基础构建；PE DWARF 变量解码由 Linux 上的 `pe-dwarf` job 覆盖。
 
 构建产物（Linux / Windows 二进制）会作为 Actions artifact 上传，可在工作流页面下载。
 
@@ -271,7 +273,7 @@ GitHub Actions 在每次推送到 `main` 和 PR 时自动运行五条验证线�
 
 ## 完整文档
 
-本项目已归档，完整文档集与代码、测试冻结在同一版本 `v0.2.0`：
+本项目已归档，完整文档集与代码、测试冻结在同一版本 `v0.2.1`：
 
 | 文档 | 内容 |
 |---|---|
@@ -310,11 +312,11 @@ bash run.sh        # 启动 QEMU，串口输出结果
 [K64] PE 映像基址=0x0000000000400000 ImageBase=0x00400000
 [K64] 导出符号数=3
 [K64] vd_version 地址=0x0000000000402ce0
-[K64] veridoc 版本 = 0.2.0
+[K64] veridoc 版本 = 0.2.1
 [K64] 完成
 ```
 
-`veridoc 版本 = 0.2.0` 是**真实的 PE 代码在长模式下跑出来并返回的字符串**，不是硬编码——这一条同时证明了 PE 头解析、节展开、导出表、导入桩、32→64 位切换、跨映像函数调用全部正确。
+`veridoc 版本 = 0.2.1` 是**真实的 PE 代码在长模式下跑出来并返回的字符串**，不是硬编码——这一条同时证明了 PE 头解析、节展开、导出表、导入桩、32→64 位切换、跨映像函数调用全部正确。
 
 导出只有 3 个是有意为之：`export.def` 只暴露 `vd_version` / `vd_create` / `vd_now_us`，其余 API 在 `--exclude-all-symbols` 之外不导出——导出表越小，越能确认解析的是"按名字查表"而不是"碰巧扫到一段能跑的代码"。
 

@@ -1,6 +1,6 @@
 # Veridoc 构建、CI 与发布指南
 
-> 版本 0.2.0 · 最终归档版  
+> 版本 0.2.1 · 最终归档版<br>
 > 本文只讲“怎么把它编出来、测出来、发出去”。设计原理见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
@@ -12,13 +12,15 @@
 | CMake ≥ 3.16 | 必需 | 必需 | 必需 | 必需 | 必需 |
 | gcc / clang | 必需 | 必需 | clang | x86_64-w64-mingw32-gcc | MinGW-w64 gcc |
 | libelf | 必需 | 必需 | `libelf` | — | — |
-| libdwarf | 推荐 | 不需要 | 可选 | — | 可选（PE DWARF） |
+| libdwarf | 推荐（CI 固定 20210528） | 不需要 | 可选 | — | MSYS2 MINGW64 无此包，CI 不启用 |
 | Capstone | 推荐 | 推荐 | `libcapstone` | 可选 | `mingw-w64-x86_64-capstone` |
 | readline | 可选 | 可选 | 可选 | — | — |
 | mingw-w64 | — | — | — | 必需 | — |
 | QEMU + `as`/`ld` 多目标 | 仅裸机验证 | — | — | 仅裸机验证 | — |
 
 缺少 libdwarf 会自动降级：断点、反汇编、符号、全局变量（符号表）仍可用，只是没有源码行号与局部变量。缺少 Capstone 会定义 `VD_NO_CAPSTONE`，反汇编受限。缺少 readline 会定义 `VD_NO_READLINE`，改用 `fgets`。
+
+> **API 兼容性**：本项目使用 libdwarf 的传统接口（`dwarf_init`、`Dwarf_Locdesc`、`dwarf_siblingof` 等）。2023 年之后的 libdwarf 移除了这些接口，因此 CI 通过 `.github/actions/setup-libdwarf` 从源码固定构建 **20210528**。本地构建也应使用该版本或兼容版本。
 
 ---
 
@@ -112,10 +114,12 @@ cmake --build build -j4
 | `linux-full` | ubuntu-latest | 安装完整依赖 → 运行 `tests/run_tests.sh`（209 项）→ 上传 Linux 二进制 |
 | `linux-minimal` | ubuntu-latest | `-DVD_WITH_DWARF=OFF` 构建 → `break/run/regs` 冒烟 |
 | `windows-cross` | ubuntu-latest | `scripts/build-windows.sh --cross` → `file` 校验 → 上传 exe |
-| `windows-native` | windows-latest + MSYS2 | MinGW-w64 构建（开 PE DWARF）→ `help break` 基础验证 → 上传 exe |
+| `windows-native` | windows-latest + MSYS2 | MinGW-w64 基础构建（不开 PE DWARF）→ `help break` 基础验证 → 上传 exe |
 | `pe-dwarf` | ubuntu-latest | `tests/run_pe_dwarf_test.sh` 验证 PE 内嵌 DWARF 变量解码与 RVA 归一化 |
 
 CI 在每次推送 `main` 和 PR 时触发；`v*` 标签触发 Release 工作流。
+
+Linux 的 `linux-full`、`pe-dwarf` 以及 Release 的 `build-linux` 都会先执行复合 Action `.github/actions/setup-libdwarf`，从源码构建 libdwarf 20210528 并通过环境变量注入头文件/库路径，避免发行版新版 libdwarf 的 API 漂移。
 
 > 注意：`windows-cross` 与 `windows-native` 验证的是构建与基础命令，不等同于在真机 Windows 上跑完 209 项端到端测试。端到端注入/函数调用回归在 POSIX 侧完成。
 
@@ -167,11 +171,11 @@ bash run.sh
 [K64] PE 映像基址=0x0000000000400000 ImageBase=0x00400000
 [K64] 导出符号数=3
 [K64] vd_version 地址=0x0000000000402ce0
-[K64] veridoc 版本 = 0.2.0
+[K64] veridoc 版本 = 0.2.1
 [K64] 完成
 ```
 
-`veridoc 版本 = 0.2.0` 是真实的 PE 代码在长模式下跑出来并返回的字符串，不是硬编码。它同时证明 PE 头解析、节展开、导出表、导入桩、32→64 切换和跨映像调用都正确。
+`veridoc 版本 = 0.2.1` 是真实的 PE 代码在长模式下跑出来并返回的字符串，不是硬编码。它同时证明 PE 头解析、节展开、导出表、导入桩、32→64 切换和跨映像调用都正确。
 
 导出只留 3 个是有意的：导出表越小，越能确认加载器是在“按名字查表”，而不是碰巧扫到一段能跑的代码。
 
@@ -195,8 +199,8 @@ bash run.sh
 ### 7.2 打标签触发 Release
 
 ```bash
-git tag -a v0.2.0 -m "Veridoc 0.2.0 final"
-git push origin v0.2.0
+git tag -a v0.2.1 -m "Veridoc 0.2.1 final"
+git push origin v0.2.1
 ```
 
 `.github/workflows/release.yml` 会：
@@ -205,7 +209,7 @@ git push origin v0.2.0
 2. 交叉编译 Windows x64 二进制；
 3. 创建 GitHub Release，上传 `veridoc-linux-x86_64` 与 `veridoc-windows-x86_64.exe`，并自动生成 Release Notes。
 
-归档版已经带有 `v0.2.0` 标签。
+归档版已经带有 `v0.2.1` 标签。
 
 ---
 

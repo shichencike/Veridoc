@@ -21,7 +21,7 @@ echo "编译 PE DWARF harness..."
 gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Iinclude -Isrc \
     -o "$TMP/pe_dwarf_harness" tests/pe_dwarf_harness.c \
     src/platform/posix/dwarf_vars.c src/util.c \
-    -ldwarf -lelf
+    -ldwarf -lelf -lz
 
 echo "验证 PE 内嵌 DWARF 变量解码..."
 "$TMP/pe_dwarf_harness" "$TMP/demo-pe.exe"

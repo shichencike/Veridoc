@@ -1,6 +1,6 @@
 # Veridoc 用户手册
 
-> 版本 0.2.0 · 最终归档版  
+> 版本 0.2.1 · 最终归档版<br>
 > 本文覆盖**全部交互命令**、表达式语义、输出解读、典型工作流与排错。  
 > 想读源码实现请转 [ARCHITECTURE.md](ARCHITECTURE.md)；想看实战对照请转 [DEBUGGING_EXPERIENCE.md](DEBUGGING_EXPERIENCE.md)。
 

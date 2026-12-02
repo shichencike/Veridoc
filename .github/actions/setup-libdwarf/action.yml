@@ -1,0 +1,37 @@
+name: 安装旧版 libdwarf（传统 API）
+description: 从源码构建 libdwarf 20210528，避免新版 libdwarf 移除 dwarf_init/Dwarf_Locdesc 等传统接口后导致的编译失败。
+
+runs:
+  using: composite
+  steps:
+    - name: 构建并安装 libdwarf 20210528
+      shell: bash
+      run: |
+        set -euo pipefail
+        PREFIX="$HOME/.local"
+
+        # 缓存命中时直接复用（同一 job 内多 step 不会重复构建）
+        if [ -f "$PREFIX/include/libdwarf/libdwarf.h" ] && [ -f "$PREFIX/lib/libdwarf.a" ]; then
+          echo "libdwarf 20210528 已存在，跳过构建"
+        else
+          echo "克隆并构建 libdwarf 20210528..."
+          rm -rf "$RUNNER_TEMP/libdwarf-code"
+          git clone --quiet --depth 1 --branch 20210528 \
+            https://github.com/davea42/libdwarf-code.git "$RUNNER_TEMP/libdwarf-code"
+          cd "$RUNNER_TEMP/libdwarf-code"
+          ./configure --prefix="$PREFIX" >/dev/null
+          make -j4 >/dev/null
+          make install >/dev/null
+
+          # 项目源码按 <libdwarf/libdwarf.h> 包含；旧版安装在 include/ 根目录
+          mkdir -p "$PREFIX/include/libdwarf"
+          cp "$PREFIX/include/libdwarf.h"  "$PREFIX/include/libdwarf/libdwarf.h"
+          cp "$PREFIX/include/dwarf.h"     "$PREFIX/include/libdwarf/dwarf.h"
+        fi
+
+        echo "CMAKE_PREFIX_PATH=$PREFIX" >> "$GITHUB_ENV"
+        echo "CPATH=$PREFIX/include" >> "$GITHUB_ENV"
+        echo "LIBRARY_PATH=$PREFIX/lib" >> "$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$PREFIX/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+        echo "libdwarf 已就绪: $PREFIX"

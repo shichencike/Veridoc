@@ -23,7 +23,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake gcc libelf-dev libdwarf-dev libcapstone-dev libreadline-dev
+            cmake gcc libelf-dev libcapstone-dev libreadline-dev
+
+      # 新版 libdwarf 移除了项目使用的传统 API；固定构建 20210528
+      - name: 安装旧版 libdwarf
+        uses: ./.github/actions/setup-libdwarf
 
       - name: 构建
         run: |

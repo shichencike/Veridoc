@@ -25,7 +25,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake gcc g++ libelf-dev libdwarf-dev libcapstone-dev libreadline-dev
+            cmake gcc g++ libelf-dev libcapstone-dev libreadline-dev
+
+      # Ubuntu 新版 libdwarf 已移除 dwarf_init/Dwarf_Locdesc 等传统接口；
+      # 项目固定使用 20210528，避免 API 漂移导致 CI 失败。
+      - name: 安装旧版 libdwarf
+        uses: ./.github/actions/setup-libdwarf
 
       - name: 放宽 ptrace 限制（如允许）
         run: sudo sysctl -w kernel.yama.ptrace_scope=0 || true
@@ -103,9 +108,11 @@ jobs:
 
   # ---------------------------------------------------------------
   # Windows 原生：MSYS2 MinGW-w64，真实 Win32 环境构建 + 基础验证
+  # 注：当前 MSYS2 MINGW64 仓库没有 libdwarf 包，此线只验证基础构建；
+  #     PE DWARF 变量解码由 Linux 上的 pe-dwarf job 覆盖。
   # ---------------------------------------------------------------
   windows-native:
-    name: Windows 原生（MSYS2 MinGW-w64）
+    name: Windows 原生（MSYS2 MinGW-w64，基础构建）
     runs-on: windows-latest
     defaults:
       run:
@@ -123,12 +130,11 @@ jobs:
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-capstone
-            mingw-w64-x86_64-libdwarf
 
-      - name: 构建（启用 PE 内嵌 DWARF）
+      - name: 构建（基础配置，不启用 PE DWARF）
         run: |
           cmake -S . -B build-msys2 -G "MinGW Makefiles" \
-            -DCMAKE_BUILD_TYPE=Release -DVD_WINDOWS_DWARF=ON
+            -DCMAKE_BUILD_TYPE=Release
           cmake --build build-msys2 -j4
 
       - name: 基础验证（加载与内建文档）
@@ -157,7 +163,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc mingw-w64 libdwarf-dev libelf-dev
+            gcc mingw-w64 libelf-dev
+
+      - name: 安装旧版 libdwarf
+        uses: ./.github/actions/setup-libdwarf
 
       - name: 运行 PE DWARF harness
         run: bash tests/run_pe_dwarf_test.sh

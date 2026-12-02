@@ -1,7 +1,7 @@
 # Veridoc 归档说明
 
 > 归档日期：**2026-12-02**  
-> 归档版本：**v0.2.0**  
+> 归档版本：**v0.2.1**<br>
 > 仓库状态：**只读快照，不再接受功能变更、issue 修复或 PR**
 
 ---
@@ -26,7 +26,7 @@
 - 平台：Linux / Termux（ptrace + ELF + DWARF）、Windows（Debug API + PE/COFF + 可选 DWARF）。
 - 命令：断点、条件断点、ignore、enable/disable、监视点、信号捕获、源码级/指令级单步、until、finish、jump、多帧、多线程、源码查看、表达式求值、内存查看、变量写入、display、trace、source、attach/detach、debug、inject、help。
 - 特殊能力：在目标进程里调用函数、注入 DLL/.so、借当前线程执行桩并恢复现场、裸机 QEMU 加载真实 PE 代码。
-- 版本串：`VD_VERSION "0.2.0"`。
+- 版本串：`VD_VERSION "0.2.1"`。
 
 逐项说明见 [USER_MANUAL.md](USER_MANUAL.md)，实现见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证等级见 [TESTING.md](TESTING.md)。
 
@@ -39,9 +39,9 @@
 | Linux 完整端到端 | **209 项断言全部通过**（40 组场景） |
 | Linux 无 DWARF 精简构建 | 通过，`break/run/regs` 冒烟通过 |
 | Windows MinGW 交叉编译 | 通过，产物 `veridoc.exe` 非空 |
-| Windows MSYS2 原生构建（PE DWARF） | 通过，`help break` 可用 |
+| Windows MSYS2 原生构建（基础配置） | 通过，`help break` 可用；PE DWARF 由 Linux harness 覆盖 |
 | PE 内嵌 DWARF harness | 通过 |
-| QEMU 裸机 PE 执行 | 真实 PE 代码返回 `veridoc 版本 = 0.2.0` |
+| QEMU 裸机 PE 执行 | 真实 PE 代码返回 `veridoc 版本 = 0.2.1` |
 | 文档—代码一致性 | `help` 数据源与 CLI 分发逐条对应 |
 
 未纳入基线的部分已在 [WINDOWS_INJECTION.md](WINDOWS_INJECTION.md) 与 [FAQ_AND_LIMITATIONS.md](FAQ_AND_LIMITATIONS.md) 明确标出，主要是 Windows 真机 DLL 注入与 Win64 `debug` 的端到端回归。
@@ -55,21 +55,21 @@
 ```bash
 git clone https://github.com/shichencike/Veridoc.git
 cd Veridoc
-git checkout v0.2.0
+git checkout v0.2.1
 ```
 
 归档后仓库只读，但仍可克隆、下载、打 tag 引用。
 
 ### 4.2 下载 Release
 
-推送 `v0.2.0` 标签后，GitHub Actions 会自动创建 Release，包含：
+推送 `v0.2.1` 标签后，GitHub Actions 会自动创建 Release，包含：
 
 - `veridoc-linux-x86_64`
 - `veridoc-windows-x86_64.exe`
 
 ### 4.3 离线归档包
 
-归档同时生成源码压缩包（不含构建产物），便于离线审计或长期保存。压缩包内容对应 `v0.2.0` 的完整源码树。
+归档同时生成源码压缩包（不含构建产物），便于离线审计或长期保存。压缩包内容对应 `v0.2.1` 的完整源码树。
 
 ---
 

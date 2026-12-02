@@ -1,6 +1,6 @@
 # Veridoc 测试与验证矩阵
 
-> 版本 0.2.0 · 最终归档版  
+> 版本 0.2.1 · 最终归档版<br>
 > 本文说明“哪些能力是实测过的”，以及如何在归档快照上重跑验证。
 
 ---
@@ -150,7 +150,7 @@ cd tools/vm && bash build.sh && bash run.sh
 | `linux-full` | `tests/run_tests.sh` | 209 项全量 |
 | `linux-minimal` | `cmake ... -DVD_WITH_DWARF=OFF` + `break/run/regs` | 降级构建冒烟 |
 | `windows-cross` | `scripts/build-windows.sh --cross` | Win32 后端可构建、产物非空 |
-| `windows-native` | MSYS2 + `VD_WINDOWS_DWARF=ON` + `help break` | 原生构建、内建文档可用 |
+| `windows-native` | MSYS2 + 基础构建 + `help break` | 原生构建、内建文档可用（MSYS2 MINGW64 无 libdwarf 包） |
 | `pe-dwarf` | `tests/run_pe_dwarf_test.sh` | PE DWARF 变量解码 |
 
 详见 [BUILD_AND_CI.md §5](BUILD_AND_CI.md)。
@@ -188,7 +188,7 @@ cd tools/vm && bash build.sh && bash run.sh
 - **Linux 完整路径**：209 项端到端断言全部通过。
 - **Linux 精简路径**：无 DWARF 构建与基础断点/寄存器通过。
 - **Windows 路径**：交叉编译与 MSYS2 原生构建通过；PE DWARF harness 通过；真机端到端注入未纳入 CI。
-- **裸机路径**：QEMU 长模式真实 PE 代码返回 `veridoc 版本 = 0.2.0`。
+- **裸机路径**：QEMU 长模式真实 PE 代码返回 `veridoc 版本 = 0.2.1`。
 - **文档路径**：每条命令均有内建 `help` 文档，且本手册逐条展开。
 
 这就是归档版的可复现基线。

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(veridoc VERSION 0.2.0 LANGUAGES C)
+project(veridoc VERSION 0.2.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -107,7 +107,8 @@ else()
         list(APPEND VD_PLATFORM_SOURCES
              src/platform/posix/dwarf_info.c
              src/platform/posix/dwarf_vars.c)
-        list(APPEND VD_PLATFORM_DEPS ${DWARF_LIBRARY})
+        # 静态 libdwarf 需要 zlib（compression section）；动态版也能安全链接
+        list(APPEND VD_PLATFORM_DEPS ${DWARF_LIBRARY} z)
     else()
         add_definitions(-DVD_NO_DWARF)
         list(APPEND VD_PLATFORM_SOURCES src/platform/posix/dwarf_stub.c)
