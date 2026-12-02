@@ -3,7 +3,7 @@
 [![CI](https://github.com/shichencike/Veridoc/actions/workflows/ci.yml/badge.svg)](https://github.com/shichencike/Veridoc/actions/workflows/ci.yml)
 
 > 更符合人类的原生调试器，文档更精确。<br>
-> **状态：已归档（v0.2.2）**。代码、文档、测试冻结在同一快照，详见 [归档说明](docs/ARCHIVE_NOTICE.md)。
+> **状态：项目已冻结（v0.2.2）**。代码、文档、测试冻结在同一快照，详见 [归档说明](docs/ARCHIVE_NOTICE.md)。
 
 Veridoc 是一个**用纯 C 编写、完全不依赖 gdb 的跨平台原生调试器**：
 
@@ -273,7 +273,7 @@ GitHub Actions 在每次推送到 `main` 和 PR 时自动运行五条验证线�
 
 ## 完整文档
 
-本项目已归档，完整文档集与代码、测试冻结在同一版本 `v0.2.2`：
+本项目已冻结封存，完整文档集与代码、测试停在同一版本 `v0.2.2`：
 
 | 文档 | 内容 |
 |---|---|
