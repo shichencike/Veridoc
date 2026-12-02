@@ -1,2 +1,0 @@
-b195e75a0abc1e92a013438a25acae6188f43bd602dbcb5e85511ad82a7d70ee  Veridoc-v0.2.2-source.tar.gz
-2bd36bde5df7b6192205785e1fb34635b5df34062ea04ece97bd168034824548  Veridoc-v0.2.2-source.zip

@@ -29,3 +29,8 @@ tools/vm/k64_blob.h
 .env
 *.pem
 *.key
+
+# 离线归档包（发布产物，不纳入源码树）
+Veridoc-v*.tar.gz
+Veridoc-v*.zip
+Veridoc-v*-SHA256SUMS.txt
