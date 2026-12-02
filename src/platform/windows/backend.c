@@ -11,6 +11,7 @@
 #include "internal.h"
 
 #include <stdio.h>
+#include <tlhelp32.h>
 
 /* ------------------------------------------------------------------ */
 /* 平台内存读写                                                        */
@@ -293,6 +294,102 @@ vd_status_t vd_detach(vd_debugger_t *dbg)
     return VD_OK;
 }
 
+/* 在目标进程里调用一个函数。
+ *
+ * 手法和 POSIX 侧、以及 inject 完全一致：在目标里申请一块可执行内存，
+ * 写一段调用桩，把 rip/rsp 临时指过去跑一趟，桩尾 int3 停回调试器，
+ * 读回 rax 再还原现场。不用 CreateRemoteThread——那样会和调试事件流打架，
+ * 还会让目标短暂脱离调试器控制。
+ *
+ * Win64 调用约定与 SysV 的差别，桩生成时必须逐条对上：
+ *   - 前 4 个整型参数走 rcx / rdx / r8 / r9（SysV 是 rdi/rsi/rdx/rcx）；
+ *   - 调用方必须在栈上预留 32 字节"影子空间"（home space），
+ *     被调函数可以直接把参数存进去，不预留就会被写坏；
+ *   - 进函数时 rsp % 16 == 8（call 压了 8 字节返回地址），
+ *     所以 sub rsp 的值要选成让 call 之后满足这个对齐。
+ *
+ * 见桩里注释的 [A]/[B] 两段：A 准备参数并 call，B 回来写结果再 int3。 */
+vd_status_t vd_call(vd_debugger_t *dbg, unsigned long long addr,
+                    unsigned long long *ret, int nargs,
+                    unsigned long long a1, unsigned long long a2,
+                    unsigned long long a3, unsigned long long a4)
+{
+    if (!dbg || !dbg->running || addr == 0) return VD_ERR_INVAL;
+    if (nargs > 4) return VD_ERR_NOTSUP;
+
+    vd_regs_t saved;
+    if (vd_get_regs(dbg, &saved) != VD_OK) return VD_ERR_SYSCALL;
+
+    /* 一块 4KB 的可执行内存：桩在最前面，结果槽放在 +0x800 */
+    const size_t area_bytes = 0x1000;
+    unsigned long long area = vd_inject_alloc(dbg, area_bytes);
+    if (!area) return VD_ERR_NOMEM;
+
+    vd_status_t retcode = VD_ERR_SYSCALL;
+    unsigned char *buf = (unsigned char *)calloc(1, 256);
+    if (!buf) { vd_inject_free(dbg, area, area_bytes); return VD_ERR_NOMEM; }
+    memset(buf, 0x90, 256);                 /* nop 填充，反汇编时更好读 */
+
+    unsigned char *w = buf;
+    w = vd_emit_mov_imm64(w, 1, a1);        /* mov rcx, a1 */
+    w = vd_emit_mov_imm64(w, 2, a2);        /* mov rdx, a2 */
+    w = vd_emit_mov_imm64(w, 8, a3);        /* mov r8,  a3 */
+    w = vd_emit_mov_imm64(w, 9, a4);        /* mov r9,  a4 */
+
+    w = vd_emit_mov_imm64(w, 0, addr);      /* mov rax, 目标函数 */
+    /* sub rsp, 0x28：32 字节影子空间 + 8 字节对齐补偿。
+       调用前 rsp 对齐到 16，sub 之后是 16n-0x28，call 再压 8 字节，
+       进函数时正好是 (16n-0x30) ≡ 8 (mod 16)，符合 Win64 要求。 */
+    *w++ = 0x48; *w++ = 0x83; *w++ = 0xEC; *w++ = 0x28;   /* sub rsp, 0x28 */
+    *w++ = 0xFF; *w++ = 0xD0;                             /* call rax      */
+    *w++ = 0x48; *w++ = 0x83; *w++ = 0xC4; *w++ = 0x28;   /* add rsp, 0x28 */
+
+    w = vd_emit_mov_imm64(w, 2, area + 0x800);            /* mov rdx, 结果槽 */
+    *w++ = 0x48; *w++ = 0x89; *w++ = 0x02;                /* mov [rdx], rax  */
+    *w++ = 0xCC;                                          /* int3            */
+
+    if (vd_write_mem(dbg, area, buf, 256) != VD_OK) {
+        free(buf);
+        vd_inject_free(dbg, area, area_bytes);
+        return VD_ERR_SYSCALL;
+    }
+    free(buf);
+
+    vd_regs_t regs = saved;
+    regs.rip = area;
+    /* 栈顶放在桩区之后的 0x700 处并向下对齐到 16：
+       栈用到的空间（几十字节）和桩、结果槽互不重叠。 */
+    regs.rsp = (area + 0x700) & ~0xFULL;
+    regs.rbp = 0;
+
+    if (vd_set_regs(dbg, &regs) != VD_OK) {
+        vd_inject_free(dbg, area, area_bytes);
+        return VD_ERR_SYSCALL;
+    }
+
+    unsigned long long rax = 0;
+    vd_status_t rc = vd_inject_continue(dbg, &rax);
+
+    unsigned long long result = 0;
+    vd_read_mem(dbg, area + 0x800, &result, sizeof(result));
+
+    /* 信号必须在复原之前读走：下面几行会把 stop_signal 清掉。
+       只有撞到 int3（EXCEPTION_BREAKPOINT 映射成的 5 = SIGTRAP）
+       才说明桩跑完了；任何其它信号（比如访问违例 11）都算调用失败，
+       哪怕结果槽里“看起来”有个值也不能信。 */
+    int stop_sig = (int)dbg->stop_signal;
+
+    vd_set_regs(dbg, &saved);
+    dbg->stop_signal = 0;
+    dbg->stop_addr = saved.rip;
+    vd_inject_free(dbg, area, area_bytes);
+
+    if (rc == VD_OK && stop_sig == 5 /* SIGTRAP */) retcode = VD_OK;
+    if (retcode != VD_OK) return retcode;
+    if (ret) *ret = result;
+    return VD_OK;
+}
+
 /* 设置/清除单步标志 */
 static void set_single_step(vd_debugger_t *dbg, int on)
 {
@@ -484,7 +581,12 @@ int vd_wait(vd_debugger_t *dbg)
                         dbg->stop_signal = 5; /* SIGTRAP 等价 */
 
                         int skip = 0;
-                        if (bp->condition && *bp->condition) {
+                        /* ignore：接下来 N 次命中直接跳过，不报告也不求条件 */
+                        if (bp->ignore_count > 0) {
+                            bp->ignore_count--;
+                            skip = 1;
+                        }
+                        if (!skip && bp->condition && *bp->condition) {
                             vd_frame_reset(dbg);
                             int truth = 0;
                             if (vd_eval_condition(dbg, bp->condition, &truth) == 0 &&
@@ -753,6 +855,28 @@ vd_status_t vd_set_reg(vd_debugger_t *dbg, const char *name, unsigned long long 
     SET(R12); SET(R13); SET(R14); SET(R15); SET(Rip);
     else return VD_ERR_NOTFOUND;
 #undef SET
+
+    if (!SetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
+    return VD_OK;
+}
+
+/* 整体写回寄存器：注入和 vd_call 都要靠它临时切上下文。
+   Windows 是"改完整个 CONTEXT 再 SetThreadContext"，和 ptrace 的
+   SETREGS 一个意思，但必须把 ContextFlags 置全，否则部分字段不生效。 */
+vd_status_t vd_set_regs(vd_debugger_t *dbg, const vd_regs_t *regs)
+{
+    if (!dbg || !regs || !dbg->h_thread) return VD_ERR_INVAL;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
+
+    ctx.Rax = regs->rax; ctx.Rbx = regs->rbx; ctx.Rcx = regs->rcx; ctx.Rdx = regs->rdx;
+    ctx.Rsi = regs->rsi; ctx.Rdi = regs->rdi; ctx.Rbp = regs->rbp; ctx.Rsp = regs->rsp;
+    ctx.R8  = regs->r8;  ctx.R9  = regs->r9;  ctx.R10 = regs->r10; ctx.R11 = regs->r11;
+    ctx.R12 = regs->r12; ctx.R13 = regs->r13; ctx.R14 = regs->r14; ctx.R15 = regs->r15;
+    ctx.Rip = regs->rip;
+    ctx.EFlags = (DWORD)regs->eflags;
 
     if (!SetThreadContext(dbg->h_thread, &ctx)) return VD_ERR_SYSCALL;
     return VD_OK;

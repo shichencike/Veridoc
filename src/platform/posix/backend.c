@@ -7,9 +7,13 @@
 #include "internal.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <link.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/ptrace.h>
 #include <sys/types.h>
 #include <sys/user.h>
@@ -329,6 +333,12 @@ vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid)
     unsigned long opts = (unsigned long)(PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXIT);
     ptrace(PTRACE_SETOPTIONS, pid, NULL, (void *)opts);
     attach_existing_threads(dbg, pid);
+
+    /* PIE 目标必须算运行时基址，否则符号表里的偏移（如 main = 0x1149）
+       会被当成绝对地址用——debug/break 指过去就是一段无关内存。
+       非 PIE（ET_EXEC）的符号本身就是绝对地址，基址保持 0。 */
+    dbg->load_base = dbg->elf_pie ? vd_get_load_base(pid, dbg->path) : 0;
+
     return VD_OK;
 }
 
@@ -548,7 +558,14 @@ int vd_wait(vd_debugger_t *dbg)
         dbg->stop_addr = bp->addr;
 
         int skip = 0;
-        if (bp->condition && *bp->condition) {
+        /* ignore：先于条件求值。gdb 的语义是"接下来 N 次命中不报告"，
+           所以条件也一并跳过——否则 ignore 与 condition 同时设置时，
+           用户看到的是条件判定结果，而 ignore 形同虚设。 */
+        if (bp->ignore_count > 0) {
+            bp->ignore_count--;
+            skip = 1;
+        }
+        if (!skip && bp->condition && *bp->condition) {
             /* 用命中处的实时寄存器求值：清掉可能残留的选帧上下文 */
             vd_frame_reset(dbg);
             int truth = 0;
@@ -643,6 +660,155 @@ static int wait_focus(vd_debugger_t *dbg, int singlestep)
     }
     return -1;
 }
+
+/*
+ * 在目标进程里调用一个函数。
+ *
+ * 手法（与 gdb 的 `call` 同源，这里做最小实现）：
+ *   1. 记下当前 rip / rsp / rbp；
+ *   2. 在栈顶下方留出一小段"调用区"，按 SysV 要求把 rsp 对齐到 16 字节；
+ *   3. 参数按 rdi/rsi/rdx/rcx 填入，返回地址写成 0（调用结束时若真的
+ *      执行到它，会触发 SIGSEGV，由调用方当作"函数没有正常返回"处理）；
+ *   4. rip 指向目标函数后 PTRACE_CONT，等待 SIGTRAP 或异常停下；
+ *   5. 取 rax 作为返回值，恢复寄存器现场。
+ *
+ * 调用目标函数时临时关闭单步标志，避免被单步打断。
+ */
+
+
+/* 裸续跑：不做"先越过断点"那套处理，直接 PTRACE_CONT 到遇到 SIGTRAP。
+ *
+ * 注入流程需要它：我们刚刚手工把 rip 指到自己的桩代码上，此时
+ * vd_continue 会看到"rip 处有断点"并把 rip 又改回去，桩就白写了。
+ * 这里只放行焦点线程，等它自己跑到 int3 停下。 */
+vd_status_t vd_inject_continue(vd_debugger_t *dbg, unsigned long long *out_rax)
+{
+    if (!dbg || !dbg->running) return VD_ERR_STATE;
+
+    if (ptrace(PTRACE_CONT, (pid_t)dbg->pid, NULL, NULL) < 0) return VD_ERR_SYSCALL;
+
+    vd_thread_t *t = vd_thread_current(dbg);
+    if (t) t->stopped = 0;
+
+    int rc = wait_focus(dbg, 0);
+    if (rc != 0) return VD_ERR_SYSCALL;
+
+    if (out_rax) {
+        vd_regs_t r;
+        if (vd_get_regs(dbg, &r) == VD_OK) *out_rax = r.rax;
+    }
+    /* 把停下时的现场记进 dbg：注入流程需要知道桩是"跑完了"还是"崩了"，
+       崩溃时 stop_signal 是真实信号（如 SIGSEGV），stop_addr 是崩溃指令地址。
+       这里不能走 vd_continue 那条路，所以得自己补上。 */
+    {
+        vd_regs_t r;
+        if (vd_get_regs(dbg, &r) == VD_OK) dbg->stop_addr = r.rip;
+    }
+    return VD_OK;
+}
+
+/*
+ * 在目标进程里调用一个函数。
+ *
+ * 手法（与 gdb 的 `call` 同源，这里做最小实现）：
+ *   1. 记下当前 rip / rsp / rbp；
+ *   2. 在栈顶下方留出一小段"调用区"，按 SysV 要求把 rsp 对齐到 16 字节；
+ *   3. 参数按 rdi/rsi/rdx/rcx 填入，返回地址写成 0（调用结束时若真的
+ *      执行到它，会触发 SIGSEGV，由调用方当作"函数没有正常返回"处理）；
+ *   4. rip 指向目标函数后 PTRACE_CONT，等待 SIGTRAP 或异常停下；
+ *   5. 取 rax 作为返回值，恢复寄存器现场。
+ *
+ * 调用目标函数时临时关闭单步标志，避免被单步打断。
+ */
+vd_status_t vd_call(vd_debugger_t *dbg, unsigned long long addr,
+                    unsigned long long *ret, int nargs,
+                    unsigned long long a1, unsigned long long a2,
+                    unsigned long long a3, unsigned long long a4)
+{
+    if (!dbg || !dbg->running || addr == 0) return VD_ERR_INVAL;
+    if (nargs > 4) return VD_ERR_NOTSUP;
+
+    /* 在手边的一块内存里搭一个"调用桩"，和注入用的是同一套手法：
+     *
+     *   mov rdi/rsi/rdx/rcx, 参数
+     *   mov rax, <目标函数>
+     *   sub rsp, 8          ; 让 call 之后栈对齐到 SysV 要求
+     *   call rax
+     *   mov [结果槽], rax
+     *   int3
+     *
+     * 早先的版本靠"把返回地址写成 0，函数 ret 之后跳到 0 触发 SIGSEGV"
+     * 来判断返回——这在真实程序里不可靠（rip=0 也可能被别的路径撞上），
+     * 而且根本区分不出"正常返回"和"崩在半路"。改用 int3 收尾，
+     * 撞到 SIGTRAP 才算成功，其余一律当失败。
+     *
+     * 桩和数据都放目标进程的**原栈下方**：这里不需要申请新页，
+     * 而且 SysV 的红区（128 字节）之下本来就是可用的栈空间。
+     * 真要用得多，拨 4KB 足够——这个桩只有几十字节。 */
+    vd_regs_t saved;
+    if (vd_get_regs(dbg, &saved) != VD_OK) return VD_ERR_SYSCALL;
+
+    /* 用和注入同一套方法在目标里要一块可执行内存（远程 mmap / VirtualAllocEx）。
+       早先想借目标原栈：栈向下长，saved.rsp 下方那一段未必已经映射，
+       更未必可执行——x86-64 的栈页是 RW 没有 X，桩写上去也跑不了，
+       现象是"rip 改成桩地址了，但一步都没执行"，极容易误判。 */
+    const size_t area_bytes = 0x1000;
+    unsigned long long area = vd_inject_alloc(dbg, area_bytes);
+    if (!area) return VD_ERR_NOMEM;
+
+    unsigned char buf[256];
+    memset(buf, 0x90, sizeof(buf));         /* nop 填充 */
+    unsigned char *w = buf;
+
+    /* 参数寄存器（SysV：rdi rsi rdx rcx） */
+    w = vd_emit_mov_imm64(w, 7, a1);
+    w = vd_emit_mov_imm64(w, 6, a2);
+    w = vd_emit_mov_imm64(w, 2, a3);
+    w = vd_emit_mov_imm64(w, 1, a4);
+
+    w = vd_emit_mov_imm64(w, 0, addr);         /* mov rax, 目标函数 */
+    *w++ = 0x48; *w++ = 0x83; *w++ = 0xEC; *w++ = 0x08;   /* sub rsp, 8  */
+    *w++ = 0xFF; *w++ = 0xD0;                             /* call rax    */
+    *w++ = 0x48; *w++ = 0x83; *w++ = 0xC4; *w++ = 0x08;   /* add rsp, 8  */
+
+    w = vd_emit_mov_imm64(w, 2, area + 0x800);               /* mov rdx, 结果槽 */
+    *w++ = 0x48; *w++ = 0x89; *w++ = 0x02;                /* mov [rdx], rax */
+    *w++ = 0xCC;                                          /* int3          */
+
+    if (vd_write_mem(dbg, area, buf, sizeof(buf)) != VD_OK) {
+        vd_inject_free(dbg, area, area_bytes);
+        return VD_ERR_SYSCALL;
+    }
+
+    vd_regs_t regs = saved;
+    regs.rip = area;
+    /* 栈顶放在桩区之后，向下生长，和桩区不重叠 */
+    regs.rsp = (area + 0x700) & ~0xFULL;
+    regs.rbp = 0;
+
+    if (vd_set_regs(dbg, &regs) != VD_OK) {
+        vd_inject_free(dbg, area, area_bytes);
+        return VD_ERR_SYSCALL;
+    }
+
+    unsigned long long rax = 0;
+    vd_status_t rc = vd_inject_continue(dbg, &rax);
+    int sig = (int)dbg->stop_signal;
+
+    unsigned long long result = 0;
+    vd_read_mem(dbg, area + 0x800, &result, sizeof(result));
+
+    /* 恢复现场 */
+    vd_set_regs(dbg, &saved);
+    dbg->stop_signal = 0;
+    dbg->stop_addr = saved.rip;
+    vd_inject_free(dbg, area, area_bytes);
+
+    if (rc != VD_OK || sig != 5 /* SIGTRAP */) return VD_ERR_SYSCALL;
+    if (ret) *ret = result;
+    return VD_OK;
+}
+
 
 static vd_status_t vd_step_internal(vd_debugger_t *dbg)
 {
@@ -843,6 +1009,24 @@ vd_status_t vd_get_regs(const vd_debugger_t *dbg, vd_regs_t *regs)
     regs->rsp = r.rsp; regs->ss = r.ss; regs->fs_base = r.fs_base;
     regs->gs_base = r.gs_base; regs->ds = r.ds; regs->es = r.es;
     regs->fs = r.fs;   regs->gs = r.gs;
+    return VD_OK;
+}
+
+vd_status_t vd_set_regs(vd_debugger_t *dbg, const vd_regs_t *regs)
+{
+    if (!dbg || !regs || dbg->pid <= 0) return VD_ERR_INVAL;
+    struct user_regs_struct r;
+    if (ptrace(PTRACE_GETREGS, (pid_t)dbg->pid, NULL, &r) < 0) return VD_ERR_SYSCALL;
+
+    r.r15 = regs->r15; r.r14 = regs->r14; r.r13 = regs->r13; r.r12 = regs->r12;
+    r.rbp = regs->rbp; r.rbx = regs->rbx; r.r11 = regs->r11; r.r10 = regs->r10;
+    r.r9  = regs->r9;  r.r8  = regs->r8;
+    r.rax = regs->rax; r.rcx = regs->rcx; r.rdx = regs->rdx;
+    r.rsi = regs->rsi; r.rdi = regs->rdi;
+    r.rip = regs->rip; r.eflags = regs->eflags;
+    r.rsp = regs->rsp;
+
+    if (ptrace(PTRACE_SETREGS, (pid_t)dbg->pid, NULL, &r) < 0) return VD_ERR_SYSCALL;
     return VD_OK;
 }
 

@@ -158,6 +158,57 @@ vd_status_t vd_until(vd_debugger_t *dbg, const char *spec)
     return vd_continue(dbg);
 }
 
+/* 把 PC 跳到指定位置。
+ *
+ * 只改 rip，不碰栈与其他寄存器——这是"重跑一段代码"最短的路径：
+ * 比如某次分支走错了，用 set 改掉判断条件，再 jump 回分支点，不用重启进程。
+ * 前提是跳跃目标处的栈状态与当前一致（同一函数内的往回跳最安全）。 */
+vd_status_t vd_jump(vd_debugger_t *dbg, const char *location)
+{
+    if (!dbg || !location || !*location) return VD_ERR_INVAL;
+    if (!dbg->running) return VD_ERR_STATE;
+
+    unsigned long long target = 0;
+    int absolute = 0;
+
+    if (location[0] == '0' && (location[1] == 'x' || location[1] == 'X')) {
+        char *end = NULL;
+        target = strtoull(location, &end, 16);
+        if (end == location || *end != '\0') return VD_ERR_PARSE;
+        absolute = 1;
+    } else {
+        unsigned long rel = vd_sym_lookup(dbg, location);
+        if (rel) {
+            target = rel;
+        } else if (strchr(location, ':')) {
+            char *colon = strrchr(location, ':');
+            const char *p = colon + 1;
+            int digits = *p != '\0';
+            for (; *p; ++p)
+                if (*p < '0' || *p > '9') { digits = 0; break; }
+            if (!digits) return VD_ERR_NOTFOUND;
+            char *file = vd_xmalloc(colon - location + 1);
+            memcpy(file, location, colon - location);
+            file[colon - location] = '\0';
+            target = vd_addr_by_line(dbg, file, atoi(colon + 1));
+            free(file);
+            if (!target) return VD_ERR_NOTFOUND;
+        } else {
+            return VD_ERR_NOTFOUND;
+        }
+    }
+    if (!absolute) target += dbg->load_base;
+
+    vd_regs_t regs;
+    if (vd_get_regs(dbg, &regs) != VD_OK) return VD_ERR_SYSCALL;
+    regs.rip = target;
+    if (vd_set_regs(dbg, &regs) != VD_OK) return VD_ERR_SYSCALL;
+
+    dbg->stop_addr = target;
+    vd_frame_reset(dbg);
+    return VD_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* 源码级单步（step / next）                                            */
 /*                                                                     */
@@ -247,6 +298,60 @@ const vd_breakpoint_t *vd_breakpoints(const vd_debugger_t *dbg, int *count)
     return dbg->bps;
 }
 
+vd_breakpoint_t *vd_breakpoint_at(vd_debugger_t *dbg, int number)
+{
+    if (!dbg || !dbg->bps || number < 1 || number > dbg->bp_count) return NULL;
+    return &dbg->bps[number - 1];
+}
+
+vd_status_t vd_break_set_condition(vd_debugger_t *dbg, int number,
+                                   const char *condition)
+{
+    vd_breakpoint_t *bp = vd_breakpoint_at(dbg, number);
+    if (!bp) return VD_ERR_NOTFOUND;
+    free(bp->condition);
+    bp->condition = (condition && *condition) ? vd_xstrdup(condition) : NULL;
+    return VD_OK;
+}
+
+vd_status_t vd_break_set_ignore(vd_debugger_t *dbg, int number, int count)
+{
+    vd_breakpoint_t *bp = vd_breakpoint_at(dbg, number);
+    if (!bp) return VD_ERR_NOTFOUND;
+    if (count < 0) return VD_ERR_INVAL;
+    bp->ignore_count = count;
+    return VD_OK;
+}
+
+vd_status_t vd_break_set_enabled(vd_debugger_t *dbg, int number, int enabled)
+{
+    vd_breakpoint_t *bp = vd_breakpoint_at(dbg, number);
+    if (!bp) return VD_ERR_NOTFOUND;
+
+    enabled = enabled ? 1 : 0;
+    if (bp->enabled == enabled) return VD_OK;
+    bp->enabled = enabled;
+
+    /* 程序运行中才需要动内存里的 int3；没跑起来时只改标志，
+       下次 activate_all 会按 enabled 决定是否写入。 */
+    if (dbg->running) {
+        if (enabled) {
+            if (!bp->activated) {
+                unsigned long long word;
+                if (vd_platform_read_word(dbg, bp->addr, &word) == 0) {
+                    bp->orig_byte = word & 0xff;
+                    vd_platform_write_word(dbg, bp->addr,
+                                           (word & ~0xffULL) | 0xccULL);
+                    bp->activated = 1;
+                }
+            }
+        } else if (bp->activated) {
+            vd_bp_restore_byte(dbg, bp);
+        }
+    }
+    return VD_OK;
+}
+
 /* ---- 信号捕获点 ---- */
 
 static const char *const vd_signal_names[] = {
@@ -294,6 +399,13 @@ int vd_caught_signal(const vd_debugger_t *dbg)
 /* ------------------------------------------------------------------ */
 /* 符号公共 API                                                        */
 /* ------------------------------------------------------------------ */
+
+/* 当前加载基址：PIE / PE 的运行时偏移，非 PIE 为 0。
+   符号表给的是相对地址，运行期地址 = 基址 + 相对地址。 */
+unsigned long long vd_load_base(const vd_debugger_t *dbg)
+{
+    return dbg ? dbg->load_base : 0;
+}
 
 vd_status_t vd_resolve_symbol(const vd_debugger_t *dbg, const char *name,
                               unsigned long *addr)
@@ -492,7 +604,10 @@ vd_status_t vd_eval(const vd_debugger_t *dbg, const char *expr, char **out)
         have_regs = 1;
     }
     if (have_regs) {
-#define CHECK_REG(n) if (strcmp(expr, #n) == 0) { \
+        /* gdb 习惯写 `p $rax`：剥掉 `$` 再比对，让两种写法输出一致
+           （都是 hex + 十进制），否则 `p rax` 与 `p $rax` 会给出两种格式。 */
+        const char *re = (expr[0] == '$') ? expr + 1 : expr;
+#define CHECK_REG(n) if (strcmp(re, #n) == 0) { \
         char b[64]; snprintf(b, sizeof(b), "0x%llx (%llu)", regs.n, regs.n); \
         *out = vd_xstrdup(b); return VD_OK; }
         CHECK_REG(rax); CHECK_REG(rbx); CHECK_REG(rcx); CHECK_REG(rdx);

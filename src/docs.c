@@ -96,6 +96,67 @@ static const vd_doc_t g_docs[] = {
         "veridoc> delete 1\nveridoc> delete watch 2"
     },
     {
+        "jump",
+        "把 PC 跳到指定位置（不重启进程）",
+        "jump <函数名|文件:行号|0x地址>",
+        "改写当前线程的 rip，让执行流从新位置继续。只动 rip，不改栈和其他"
+        "寄存器，所以目标位置必须与当前栈状态自洽——同一函数内往回跳最安全。"
+        "典型用法：用 set 改掉判断条件后跳回分支点重跑，或从出错分支跳回正常路径。",
+        "veridoc> jump demo.c:42\nveridoc> jump main"
+    },
+    {
+        "condition",
+        "修改已有断点的条件",
+        "condition <断点编号> [表达式]",
+        "给已经存在（或曾经命中过）的断点换条件，不必先 delete 再 break。"
+        "省略表达式表示清除条件，断点恢复为无条件命中。"
+        "条件在命中处用当前帧的寄存器求值，因此可以引用局部变量、"
+        "全局变量与寄存器。",
+        "veridoc> condition 2 i == 5\nveridoc> condition 2"
+    },
+    {
+        "ignore",
+        "忽略断点接下来的若干次命中",
+        "ignore <断点编号> <次数>",
+        "让断点在接下来的 N 次命中时静默跳过，不打印、也不求条件，"
+        "第 N+1 次才真正停下。典型用途是跳过循环前几轮，"
+        "比如 `ignore 1 100` 直接看第 101 次迭代。次数为 0 表示取消忽略。",
+        "veridoc> ignore 1 100"
+    },
+    {
+        "enable",
+        "启用断点",
+        "enable <编号...|all>",
+        "重新启用被 disable 的断点：把 int3 写回目标内存。"
+        "支持一次给多个编号，all 表示全部启用。",
+        "veridoc> enable 2 3\nveridoc> enable all"
+    },
+    {
+        "disable",
+        "禁用断点（保留定义）",
+        "disable <编号...|all>",
+        "暂时停用断点：把原始指令字节写回，程序不再在该处停下，"
+        "但断点定义连同条件、忽略次数都保留，随时可以 enable 回来。"
+        "这比 delete 更适合「先跳过这段观察别处」的场景。",
+        "veridoc> disable 1\nveridoc> disable all"
+    },
+    {
+        "display",
+        "每次停下自动打印表达式",
+        "display [表达式]",
+        "把表达式加入自动显示列表，之后每次程序停下都会打印一次。"
+        "不带参数时列出当前所有自动显示项。等价于在每次停止后手动 print，"
+        "适合盯着循环里的几个关键变量。",
+        "veridoc> display i\nveridoc> display counter + 1"
+    },
+    {
+        "undisplay",
+        "移除自动显示项",
+        "undisplay <编号|all>",
+        "按 display 列出的编号移除自动显示项，all 表示全部清除。",
+        "veridoc> undisplay 1\nveridoc> undisplay all"
+    },
+    {
         "watch",
         "设置写监视点（数据断点）",
         "watch <变量|表达式>",
@@ -260,6 +321,14 @@ static const vd_doc_t g_docs[] = {
         "veridoc> down"
     },
     {
+        "info registers",
+        "查看寄存器（regs 的正式写法）",
+        "info registers | info reg | regs",
+        "显示当前时刻所有通用寄存器的值（十六进制），含 rip/rsp/rbp/fs_base 等。"
+        "与 regs 完全等价，也可用 print rax / print $rax 单独求值某个寄存器。",
+        "veridoc> info registers\nveridoc> regs\nveridoc> p $rax"
+    },
+    {
         "regs",
         "查看寄存器",
         "regs",
@@ -295,6 +364,15 @@ static const vd_doc_t g_docs[] = {
         "veridoc> print rax\nveridoc> print n\nveridoc> print p\nveridoc> print nums[2]\nveridoc> print pts[1].x\nveridoc> print v\nveridoc> print v[1]\nveridoc> print items[0].weight\nveridoc> print s\nveridoc> print s[0]\nveridoc> print m\nveridoc> print f.d\nveridoc> print this->value_\nveridoc> print factorial"
     },
     {
+        "info frame",
+        "显示当前选中帧的详细信息",
+        "info frame",
+        "展开当前帧的返回/指令地址、帧基址（rbp）、栈指针（rsp）与源码位置；"
+        "停在第 0 帧时还会附带实时的 rip/rsp/rbp。backtrace 只给一行摘要，"
+        "想看具体的栈边界和保存的返回地址时用它。",
+        "veridoc> info frame\nveridoc> up\nveridoc> info frame"
+    },
+    {
         "info locals",
         "列出当前帧的全部局部变量",
         "info locals",
@@ -318,9 +396,10 @@ static const vd_doc_t g_docs[] = {
         "查看原始内存",
         "x <地址|寄存器> [字节数]",
         "从被调试进程读取内存并以十六进制+ASCII形式显示，每行16字节。"
-        "地址支持 0x 十六进制、十进制或寄存器名（如 x rsp 64）；"
-        "字节数默认64，最大4096。需程序处于运行状态。",
-        "veridoc> x rsp 64\nveridoc> x 0x7ffd1234 32"
+        "地址支持 0x 十六进制、十进制、寄存器名与符号名，可带 +/- 偏移"
+        "（如 x rsp 64、x $rbp-16 32、x main+8 16）；"
+        "末尾纯数字才作为字节数，字节数默认64，最大4096。需程序处于运行状态。",
+        "veridoc> x rsp 64\nveridoc> x $rbp-16 32\nveridoc> x main+8 16\nveridoc> x 0x7ffd1234 32"
     },
     {
         "list",
@@ -339,6 +418,33 @@ static const vd_doc_t g_docs[] = {
         "veridoc> where"
     },
     {
+        "debug",
+        "在目标进程里调用一个函数并取回返回值",
+        "debug <函数名|0x地址> [整数参数 ...]",
+        "让被调试进程自己执行一次指定函数，最多 4 个整数参数，返回后打印返回值。"
+        "做的事情和 inject 一样：写一小段调用桩到目标进程，改 rip/rsp 跳过去，"
+        "命中桩尾的 int3 后读回 rax，再把寄存器与栈还原——所以调用结束后现场是干净的，"
+        "可以接着 continue / step。适合用来复现“某函数在参数 X 下返回什么”，"
+        "或者手工触发一个只在该进程里才有效的内部函数。"
+        "参数按整数解析（支持 0x 前缀），函数名走符号表，也可直接给运行时地址。"
+        "函数若崩溃会把调试器带到崩溃现场，这正是可复现性想要的效果。",
+        "veridoc> debug factorial 5\nveridoc> debug 0x4011a0 1 2 3"
+    },
+    {
+        "inject",
+        "把 DLL / .so 注入到正在调试的进程",
+        "inject <DLL 或 .so 的绝对路径>",
+        "在当前线程上借道执行装载函数：把一小段桩代码写进目标进程（Windows 用 VirtualAllocEx，"
+        "Linux 用远程 mmap 取 RWX 页），改好 rip/rsp 让它跑一次 LoadLibraryW / dlopen，"
+        "命中桩尾的 int3 后读回返回值（模块句柄），再把寄存器与栈完整还原。"
+        "全程不创建远程线程，因此不依赖 CreateRemoteThread，也不需要目标进程配合。"
+        "寄存器、栈指针与原先的断点状态在注入后都会恢复，可以接着 continue / step。"
+        "路径必须是目标进程能看到的绝对路径（相对路径按目标的当前目录解析）。"
+        "返回 0 表示装载函数失败，通常是路径不存在、位数不匹配或依赖缺失。"
+        "Windows 下需要管理员权限才能对其它用户的进程分配内存。",
+        "veridoc> inject C:\\tools\\hook.dll\nveridoc> inject /tmp/hook.so\nveridoc> continue"
+    },
+    {
         "help",
         "查看命令文档",
         "help [命令名]",
@@ -349,7 +455,8 @@ static const vd_doc_t g_docs[] = {
         "quit",
         "退出调试器",
         "quit",
-        "终止被调试进程（若仍在运行）并退出 Veridoc。",
+        "退出 Veridoc。从 run 启动的目标会被终止；"
+        "通过 attach 接入的目标只执行 detach（先写回断点原字节），不会被杀。",
         "veridoc> quit"
     },
 };

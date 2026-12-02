@@ -19,6 +19,12 @@ build-*/
 __pycache__/
 *.pyc
 
+# QEMU 裸机验证镜像的构建产物（tools/vm/build.sh 生成）
+tools/vm/*.elf
+tools/vm/*.bin
+tools/vm/*.dll
+tools/vm/k64_blob.h
+
 # 环境变量与密钥
 .env
 *.pem

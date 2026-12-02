@@ -880,6 +880,16 @@ static int simple_ident(const char *name)
     return 1;
 }
 
+/* 找出承载全局变量的伪函数条目（DWARF 加载时生成，名字固定）。 */
+static vd_func_desc_t *find_globals_func(vd_debugger_t *dbg)
+{
+    if (!dbg || !dbg->funcs) return NULL;
+    for (int i = 0; i < dbg->func_count; ++i)
+        if (dbg->funcs[i].name && strcmp(dbg->funcs[i].name, "<globals>") == 0)
+            return &dbg->funcs[i];
+    return NULL;
+}
+
 static vd_status_t eval_global_symbol(vd_debugger_t *dbg, const char *name, char **out)
 {
     if (!simple_ident(name)) return VD_ERR_NOTFOUND;
@@ -926,24 +936,49 @@ static vd_status_t set_global_symbol(vd_debugger_t *dbg, const char *name, const
                ? VD_OK : VD_ERR_SYSCALL;
 }
 
+/* 按作用域顺序在 DWARF 里找变量并求值，返回非 NULL 即命中。
+ *
+ * 顺序是有讲究的：
+ *   1. 当前栈帧的局部/参数 —— 同名时局部必须优先（C 的作用域规则）；
+ *   2. DWARF 里的全局变量（挂在伪函数 <globals> 下）—— PE 上这是唯一能
+ *      看到全局变量的地方，因为 MinGW 把全局变量当静态符号，根本不写进
+ *      COFF 符号表。
+ *
+ * 这里不查符号表：符号表只知道"某个地址叫什么"，不知道类型，展开
+ * 成员/数组还得靠 DWARF。符号表回退由调用方按需追加。 */
+static char *eval_scoped_var(vd_debugger_t *dbg, const vd_regs_t *regs,
+                             vd_func_desc_t *f, unsigned long rel_pc,
+                             const char *name)
+{
+    if (f) {
+        char *s = eval_var_string(dbg, regs, f, rel_pc, name);
+        if (s) return s;
+    }
+    vd_func_desc_t *g = find_globals_func(dbg);
+    if (g) {
+        char *s = eval_var_string(dbg, regs, g, rel_pc, name);
+        if (s) return s;
+    }
+    return NULL;
+}
+
 vd_status_t vd_eval_variable(vd_debugger_t *dbg, const char *name, char **out)
 {
     if (!dbg || !name || !out) return VD_ERR_INVAL;
     *out = NULL;
 
-    /* 先按 DWARF 作用域查（局部/参数，带完整类型）；查不到再退到符号表。
-       不能因为 funcs == NULL 就提前返回——attach 到没带 -g 的程序时，
+    /* 不能因为 funcs == NULL 就提前返回：attach 到没带 -g 的程序时，
        全局变量仍然应该能看。 */
     if (dbg->pid > 0 && dbg->funcs) {
         vd_regs_t regs;
         unsigned long rel_pc = 0;
         vd_func_desc_t *f = NULL;
-        if (frame_context(dbg, &regs, &rel_pc, &f) == 0) {
-            *out = eval_var_string(dbg, &regs, f, rel_pc, name);
-            if (*out) return VD_OK;
-        }
+        int ok = (frame_context(dbg, &regs, &rel_pc, &f) == 0);
+        *out = eval_scoped_var(dbg, &regs, ok ? f : NULL, rel_pc, name);
+        if (*out) return VD_OK;
     }
 
+    /* 第 3 段：符号表 —— 没有 -g 的程序只剩这条路。 */
     return eval_global_symbol(dbg, name, out);
 }
 
@@ -997,7 +1032,12 @@ static double cond_primary(cond_ctx_t *c)
         return d;
     }
 
-    /* 变量名：一直读到运算符边界；"->" 属于成员路径，不能当成减号 */
+    /* 变量名：一直读到运算符边界；"->" 属于成员路径，不能当成减号。
+       `$` 前缀（gdb 习惯的寄存器写法）允许出现，但只对寄存器生效——
+       这样 `p $rbp-8`、`p/x $rax` 与 `x $rbp-16` 的写法能对上。 */
+    int dollar = 0;
+    if (*c->p == '$') { dollar = 1; ++c->p; }
+
     const char *start = c->p;
     while (*c->p) {
         char ch = *c->p;
@@ -1018,9 +1058,15 @@ static double cond_primary(cond_ctx_t *c)
         free(name);
         return (double)rv;
     }
+    /* 带 $ 却不是寄存器：说明用户想写寄存器却写错了名字，
+       直接报错比退到变量查找更有帮助（变量名不会以 $ 开头）。 */
+    if (dollar) { free(name); c->error = 1; return 0.0; }
     if (!c->func) { c->error = 1; free(name); return 0.0; }
 
-    char *text = eval_var_string(c->dbg, c->regs, c->func, c->rel_pc, name);
+    /* 作用域顺序与 print 一致：局部 → DWARF 全局。少了这一段，
+       表达式里的全局变量（比如条件断点 `counter == 5`）会直接求值失败，
+       而单独 `p counter` 却是好好的。 */
+    char *text = eval_scoped_var(c->dbg, c->regs, c->func, c->rel_pc, name);
     free(name);
     if (!text) { c->error = 1; return 0.0; }
     char *end = NULL;
@@ -1166,6 +1212,11 @@ int vd_eval_condition(vd_debugger_t *dbg, const char *expr, int *result)
     *result = 0;
     double v = 0.0;
     if (vd_eval_number(dbg, expr, &v) != 0) return -1;
+    if (getenv("VD_COND_DEBUG")) {
+        /* 条件不成立就悄悄跳过，出问题时完全无从下手；这个开关把
+           求值结果打出来，至少能判断是"值不对"还是"表达式没解析"。 */
+        fprintf(stderr, "[cond] %s => %g\n", expr, v);
+    }
     *result = (v != 0.0) ? 1 : 0;
     return 0;
 }

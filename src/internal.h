@@ -233,6 +233,7 @@ struct vd_debugger {
     /* 符号与行号（后端填充） */
     vd_symbol_t *symbols;
     int symbol_count;
+    int symbol_cap;          /* symbols 数组容量（ELF 侧按实际数量分配，不填） */
     vd_line_entry_t *lines;
     int line_count;
 
@@ -263,6 +264,10 @@ struct vd_debugger {
     /* 运行时加载基址（POSIX: PIE 基址；Windows: PE 映像基址），必须 64 位 */
     unsigned long long load_base;
     int elf_pie;             /* 1 = PIE（ET_DYN），符号/DWARF 地址需加基址 */
+
+    /* DLL 注入用：POSIX 侧借用目标栈，需要记住原 rsp */
+    int inject_rsp_saved;
+    unsigned long long inject_saved_rsp;
 
 #ifdef VD_WINDOWS
     HANDLE h_process;        /* 被调试进程句柄 */
@@ -388,6 +393,23 @@ vd_status_t vd_set_variable(vd_debugger_t *dbg, const char *name, const char *va
 unsigned long long vd_compute_cfa(const vd_debugger_t *dbg, const vd_regs_t *regs,
                                   unsigned long rel_pc);
 void vd_frame_reset(vd_debugger_t *dbg);
+
+/* ---- 远程代码执行（注入 / 函数调用共用） ---- */
+
+/* 往缓冲里写一条 "mov r64, imm64"（REX.W + B8+rd + 立即数），返回写入后的位置。
+   注入桩和函数调用桩都靠它生成机器码——桩是在目标进程里凭空执行的，
+   没有链接器帮忙，只能手拼指令。 */
+unsigned char *vd_emit_mov_imm64(unsigned char *w, unsigned char reg,
+                                 unsigned long long v);
+
+/* 裸续跑：不做"先越过断点"的处理，直接放行到下一次 SIGTRAP。
+   注入时 rip 刚被手工改到桩上，用 vd_continue 会被它改回去。 */
+vd_status_t vd_inject_continue(vd_debugger_t *dbg, unsigned long long *out_rax);
+
+/* 在目标进程里申请一块可写内存（Windows: VirtualAllocEx；
+   POSIX: 远程 mmap 取 RWX 页），失败返回 0。 */
+unsigned long long vd_inject_alloc(vd_debugger_t *dbg, size_t len);
+void vd_inject_free(vd_debugger_t *dbg, unsigned long long addr, size_t len);
 
 /* ---- 工具 ---- */
 void *vd_xmalloc(size_t n);

@@ -85,6 +85,9 @@ int vd_bp_common_remove(vd_debugger_t *dbg, int number)
 void vd_bp_restore_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp)
 {
     unsigned long long word;
+    /* 没写过 int3 就谈不上恢复。orig_byte 在从未激活时是 0，
+       贸然写回会把目标地址的首字节清成 0x00，直接把指令改坏。 */
+    if (!bp || !bp->activated) return;
     if (vd_platform_read_word(dbg, bp->addr, &word) != 0) return;
     word = (word & ~0xffULL) | (bp->orig_byte & 0xffULL);
     vd_platform_write_word(dbg, bp->addr, word);
@@ -94,6 +97,10 @@ void vd_bp_restore_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp)
 void vd_bp_insert_byte(vd_debugger_t *dbg, vd_breakpoint_t *bp)
 {
     unsigned long long word;
+    /* 禁用的断点绝不能写回 0xcc。continue/step/stepi 在越过断点后都会
+       调用本函数重布，若不在这里拦一道，"disable 之后继续"会立刻又停在
+       同一个位置——用户看到的是 disable 完全没生效。 */
+    if (!bp || !bp->enabled) return;
     if (vd_platform_read_word(dbg, bp->addr, &word) != 0) return;
     vd_platform_write_word(dbg, bp->addr, (word & ~0xffULL) | 0xccULL);
     bp->activated = 1;

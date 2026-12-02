@@ -44,6 +44,7 @@ typedef struct vd_breakpoint {
     int activated;           /* 1 = 已写入进程内存（内部使用） */
     int hit_count;           /* 命中次数 */
     int temporary;           /* 1 = 一次性断点，命中后自动删除（tbreak / until 用） */
+    int ignore_count;        /* 还需忽略的命中次数（ignore 命令） */
 } vd_breakpoint_t;
 
 /* ------------------------------------------------------------------ */
@@ -120,9 +121,34 @@ unsigned long long vd_now_us(void);
 /** 附加到一个已存在的进程。 */
 vd_status_t vd_attach(vd_debugger_t *dbg, pid_t pid);
 
+/** 在目标进程里调用一个函数（SysV x64：前 6 个整数参数走寄存器）。
+ *  临时借用目标线程的上下文，返回后恢复 rip/rsp，不影响现场。
+ *  只支持返回整数、参数不超过 6 个整数的函数；Windows 后端返回 VD_ERR_NOTSUP。 */
+vd_status_t vd_call(vd_debugger_t *dbg, unsigned long long addr,
+                    unsigned long long *ret, int nargs,
+                    unsigned long long a1, unsigned long long a2,
+                    unsigned long long a3, unsigned long long a4);
+
 /** 解除附加：恢复所有断点原字节，让进程继续独立运行。
  *  attach 接入的进程在退出调试器时默认调用它（不会杀死目标进程）。 */
 vd_status_t vd_detach(vd_debugger_t *dbg);
+
+/** 把 DLL 注入正在调试的进程，并返回它在目标里的加载基址。
+ *
+ *  实现走的是"远程 LoadLibraryW"那一套，但不用 CreateRemoteThread：
+ *  目标本来就被我们停在断点上，直接借当前线程的手执行一小段桩代码
+ *  （mov rax,LoadLibraryW / mov rcx,path / call rax / int3），
+ *  跑完自动停回调试器，再恢复原寄存器现场。
+ *
+ *  这样做的理由：CreateRemoteThread 会让目标短暂多出一个线程并真正跑起来，
+ *  与调试事件流（DebugActiveProcess 的 wait 循环）互相干扰；
+ *  借手执行则全程都在"我们控制的停止点"之间跳转，语义干净。
+ *
+ *  dll_path 可以是相对路径，内部会转成绝对路径再转 UTF-16。
+ *  out_base 可为 NULL；非 NULL 时写入目标进程里的模块基址（0 = 加载失败）。
+ *  只支持 Windows（返回 VD_ERR_NOTSUP）。 */
+vd_status_t vd_inject_dll(vd_debugger_t *dbg, const char *dll_path,
+                          unsigned long long *out_base);
 
 /** 继续执行。返回后 dbg 处于停止状态。 */
 vd_status_t vd_continue(vd_debugger_t *dbg);
@@ -143,6 +169,10 @@ vd_status_t vd_nexti(vd_debugger_t *dbg);
 
 /** 运行到当前函数返回。 */
 vd_status_t vd_finish(vd_debugger_t *dbg);
+
+/** 把当前线程的 PC 跳到指定位置（函数名 / 文件:行 / 0x 地址）。
+ *  只改 rip，不动栈与其他寄存器，因此跳跃范围内的栈状态必须自洽。 */
+vd_status_t vd_jump(vd_debugger_t *dbg, const char *location);
 
 /** 等待被调试进程的下一次停止事件。返回停止信号编号（>0）或负数错误。 */
 int vd_wait(vd_debugger_t *dbg);
@@ -185,8 +215,21 @@ const vd_watchpoint_t *vd_watchpoints(const vd_debugger_t *dbg, int *count);
 /** 按编号删除断点（编号从 1 开始）。 */
 vd_status_t vd_delete_breakpoint(vd_debugger_t *dbg, int number);
 
+/** 修改已有断点的条件（condition 为 NULL 或空串表示清除条件）。 */
+vd_status_t vd_break_set_condition(vd_debugger_t *dbg, int number,
+                                   const char *condition);
+
+/** 设置断点的忽略次数：接下来 count 次命中直接跳过，不通知用户。 */
+vd_status_t vd_break_set_ignore(vd_debugger_t *dbg, int number, int count);
+
+/** 启用 / 禁用断点。禁用时把原始字节写回，程序不再在该处停下。 */
+vd_status_t vd_break_set_enabled(vd_debugger_t *dbg, int number, int enabled);
+
 /** 获取断点数组与数量（由调试器管理，调用者不要释放）。 */
 const vd_breakpoint_t *vd_breakpoints(const vd_debugger_t *dbg, int *count);
+
+/** 取可修改的断点指针（内部用；按编号，编号从 1 开始）。 */
+vd_breakpoint_t *vd_breakpoint_at(vd_debugger_t *dbg, int number);
 
 /** 设置信号捕获点：当被调试进程收到 signo 时停下。name 如 "SIGSEGV"。 */
 vd_status_t vd_catch(vd_debugger_t *dbg, int signo, const char *name);
@@ -217,6 +260,9 @@ typedef struct vd_regs {
 /** 读取全部通用寄存器。 */
 vd_status_t vd_get_regs(const vd_debugger_t *dbg, vd_regs_t *regs);
 
+/** 整体写回寄存器（用于临时切换上下文执行函数调用）。 */
+vd_status_t vd_set_regs(vd_debugger_t *dbg, const vd_regs_t *regs);
+
 /** 写一个寄存器（按名称，如 "rax"、"rip"）。 */
 vd_status_t vd_set_reg(vd_debugger_t *dbg, const char *name, unsigned long long value);
 
@@ -235,6 +281,10 @@ vd_status_t vd_write_mem(vd_debugger_t *dbg, unsigned long long addr,
 /** 按函数名解析地址。成功返回 0 并通过 addr 输出。 */
 vd_status_t vd_resolve_symbol(const vd_debugger_t *dbg, const char *name,
                               unsigned long *addr);
+
+/** 当前加载基址（PIE/PE 的运行时偏移；非 PIE 为 0）。
+ *  符号表给出的是相对地址，运行期实际地址 = 基址 + 相对地址。 */
+unsigned long long vd_load_base(const vd_debugger_t *dbg);
 
 /** 按 文件:行 解析地址。 */
 vd_status_t vd_resolve_line(const vd_debugger_t *dbg, const char *file,

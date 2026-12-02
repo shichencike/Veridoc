@@ -18,6 +18,7 @@ set(VD_COMMON_SOURCES
     src/util.c
     src/source.c
     src/main.c
+    src/inject_common.c
     src/platform/breakpoint_common.c
     src/platform/thread_common.c
     src/platform/disasm_capstone.c
@@ -72,6 +73,7 @@ if(WIN32)
     set(VD_PLATFORM_SOURCES
         src/platform/windows/backend.c
         src/platform/windows/pe_info.c
+        src/platform/windows/inject.c
     )
     if(VD_HAVE_WIN_DWARF)
         add_definitions(-DVD_WINDOWS_WITH_DWARF)
@@ -96,6 +98,7 @@ else()
         src/platform/posix/elf_info.c
         src/platform/posix/pie.c
         src/platform/posix/siginfo.c
+        src/platform/posix/inject_posix.c
     )
     if(ELF_LIBRARY)
         list(APPEND VD_PLATFORM_DEPS ${ELF_LIBRARY})
@@ -139,7 +142,12 @@ if(CAPSTONE_INCLUDE_DIR)
     target_include_directories(veridoc PRIVATE ${CAPSTONE_INCLUDE_DIR})
 endif()
 
-target_link_libraries(veridoc ${VD_PLATFORM_DEPS})
+# m / dl 是 POSIX 的东西；MinGW 交叉编译时给 -ldl 会直接链接失败。
+if(WIN32)
+    target_link_libraries(veridoc ${VD_PLATFORM_DEPS})
+else()
+    target_link_libraries(veridoc ${VD_PLATFORM_DEPS} m dl)
+endif()
 
 if(VD_STATIC AND NOT WIN32)
     target_link_options(veridoc PRIVATE -static)

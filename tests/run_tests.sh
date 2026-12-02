@@ -477,6 +477,168 @@ check "脚本遇到 quit 只结束脚本" "$OUT" "veridoc> quit"
 rm -f "$SCRIPT"
 
 echo ""
+echo "[测试 35] debug：在目标进程里调用函数并取回返回值"
+
+gcc -g -O0 -o build-cmake/inject-target tests/fixtures/inject_target.c || exit 1
+
+./build-cmake/inject-target >/dev/null 2>&1 &
+CALL_PID=$!
+sleep 0.4
+
+OUT=$(printf "attach $CALL_PID\ndebug add 3 4\ndebug add 100 200\nquit\n" | timeout 25 ./veridoc 2>&1)
+check "函数调用返回正确值 (3+4)" "$OUT" "add() 返回 7"
+check "函数调用返回正确值 (100+200)" "$OUT" "返回 300 "
+check "调用后进程仍可交互" "$OUT" "veridoc> quit"
+
+if kill -0 $CALL_PID 2>/dev/null; then
+    echo "  ✓ 函数调用后目标进程仍存活"
+    PASS=$((PASS+1))
+else
+    echo "  ✗ 函数调用把目标进程搞死了"
+    FAIL=$((FAIL+1))
+fi
+kill $CALL_PID 2>/dev/null
+wait $CALL_PID 2>/dev/null
+
+echo ""
+echo "[测试 36] inject：把共享库注入目标进程"
+
+gcc -shared -fPIC -o build-cmake/libinject-hook.so tests/fixtures/inject_hook.c || exit 1
+
+./build-cmake/inject-target >/dev/null 2>&1 &
+INJ_PID=$!
+sleep 0.4
+
+HOOK_PATH="$PWD/build-cmake/libinject-hook.so"
+OUT=$(printf "attach $INJ_PID\ninject $HOOK_PATH\nquit\n" | timeout 25 ./veridoc 2>&1)
+check "注入返回模块句柄" "$OUT" "已注入 .*libinject-hook\.so，加载基址 0x[0-9a-f]"
+
+if grep -q "libinject-hook.so" /proc/$INJ_PID/maps 2>/dev/null; then
+    echo "  ✓ 共享库确实出现在目标进程的映射表里"
+    PASS=$((PASS+1))
+else
+    echo "  ✗ 共享库没有真正加载进目标进程"
+    FAIL=$((FAIL+1))
+fi
+
+if kill -0 $INJ_PID 2>/dev/null; then
+    echo "  ✓ 注入后目标进程仍存活"
+    PASS=$((PASS+1))
+else
+    echo "  ✗ 注入把目标进程搞死了"
+    FAIL=$((FAIL+1))
+fi
+kill $INJ_PID 2>/dev/null
+wait $INJ_PID 2>/dev/null
+
+# 路径不存在时应如实报“加载失败”，而不是假装成功
+./build-cmake/inject-target >/dev/null 2>&1 &
+BAD_PID=$!
+sleep 0.4
+OUT=$(printf "attach $BAD_PID\ninject /nonexistent/nope.so\nquit\n" | timeout 25 ./veridoc 2>&1)
+check "不存在的库如实报失败" "$OUT" "加载失败"
+kill $BAD_PID 2>/dev/null
+wait $BAD_PID 2>/dev/null
+
+echo ""
+echo "[测试 37] 全局变量在表达式与条件断点里可用"
+
+gcc -g -O0 -no-pie -o build-cmake/globals-test tests/fixtures/globals_demo.c || exit 1
+
+# print 的算术表达式里出现全局变量
+OUT=$(printf 'break globals_demo.c:22\nrun\ncontinue\np counter + 1\np limit * 2\np table[3]\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "全局变量参与算术表达式" "$OUT" "counter + 1 = 1"
+check "全局常量参与乘法" "$OUT" "limit \* 2 = 6"
+check "全局数组按索引求值" "$OUT" "table\[3\] = 40"
+
+# 条件断点里引用全局变量——修复前这里会求值失败，条件被当成假，
+# 断点永远不命中，程序直接跑完退出。
+OUT=$(printf 'break globals_demo.c:22 if counter == 3\nrun\ncontinue\np counter\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "条件断点里引用全局变量能命中" "$OUT" "已停止"
+check "命中时全局变量为条件指定的值" "$OUT" "counter = 3"
+
+# 同名时局部变量必须优先（C 的作用域规则）。这里 i 是 main 的循环变量、
+# counter 是全局，两者在同一个断点处都要能求值，互不遮蔽。
+OUT=$(printf 'break globals_demo.c:22 if counter == 3\nrun\ncontinue\np i\np counter\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "条件命中处局部变量照常求值" "$OUT" "i = 3"
+check "条件命中处全局变量照常求值" "$OUT" "counter = 3"
+
+echo ""
+echo "[测试 38] x 表达式地址 / display / condition / ignore / enable-disable"
+
+# x 支持 `$reg ± 偏移`，且末尾还能跟字节数。
+# 修复前这里按空白切分，`$rbp - 16` 会被当成"地址=$rbp、字节数=- 16"，
+# 直接报"字节数须为 1-4096"，根本读不到目标变量。
+OUT=$(printf 'break globals_demo.c:22\nrun\ncontinue\nx $rbp-16\nx $rbp - 16 4\nx $rsp + 0 8\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "x 接受寄存器加减偏移" "$OUT" "内存 @ 0x"
+check "x 带空格表达式仍能指定字节数" "$OUT" "(4 字节)"
+check "x 第三次调用返回 8 字节" "$OUT" "(8 字节)"
+
+# display：每次停下自动打印
+OUT=$(printf 'break globals_demo.c:22\nrun\ndisplay counter\ncontinue\ncontinue\nundisplay all\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "display 加入成功" "$OUT" "已加入自动显示 1: counter"
+check "display 随停止自动打印" "$OUT" "1: counter = "
+check "undisplay all 清空" "$OUT" "已清除全部自动显示项"
+
+# condition：修改已有断点的条件，而不是删掉重建
+OUT=$(printf 'break globals_demo.c:22\nrun\ncondition 1 counter == 4\ncontinue\np counter\ncondition 1\ncontinue\np counter\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "condition 修改条件后按新条件命中" "$OUT" "counter = 4"
+check "condition 清除条件后恢复无条件" "$OUT" "counter = 5"
+
+# ignore：跳过前 3 次命中。循环共 6 轮，因此忽略 3 次后只剩 3 次停下。
+OUT=$(printf 'break globals_demo.c:22\nrun\nignore 1 3\ncontinue\ncontinue\ncontinue\ncontinue\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "ignore 设置成功" "$OUT" "将忽略接下来 3 次命中"
+check_count "ignore 之后只停 3 次" "$OUT" "已停止" 3
+check "ignore 耗尽后程序跑完" "$OUT" "程序已退出"
+
+# disable：停在断点上禁用，继续后不再命中
+OUT=$(printf 'break globals_demo.c:22\nrun\ncontinue\ndisable 1\ncontinue\ninfo break\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "disable 后继续不再命中" "$OUT" "程序已退出"
+check "disable 后断点定义仍在且标为禁用" "$OUT" "禁用"
+
+# enable：重新启用后恢复命中
+OUT=$(printf 'break globals_demo.c:22\nrun\ndisable all\nenable all\ncontinue\np counter\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "enable all 恢复断点" "$OUT" "已停止"
+check "enable 后断点正常命中" "$OUT" "counter = "
+
+echo ""
+echo "[测试 39] jump 改写 PC / info frame 帧详情"
+
+# jump 到 loop 之外的行，循环应当被整段跳过：counter 停在 0 而不是 6。
+OUT=$(printf 'break globals_demo.c:22\nrun\ncontinue\njump globals_demo.c:24\ncontinue\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "jump 报告目标位置" "$OUT" "已跳转到 globals_demo.c:24"
+check "jump 跳过循环剩余部分" "$OUT" "counter=0 limit=3"
+check "跳转后程序正常退出" "$OUT" "程序已退出"
+
+OUT=$(printf 'break globals_demo.c:22\nrun\ncontinue\ninfo frame\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "info frame 显示帧号" "$OUT" "帧 #0"
+check "info frame 显示指令地址" "$OUT" "指令地址  0x"
+check "info frame 显示实时寄存器" "$OUT" "实时 rip"
+check "info frame 显示源码位置" "$OUT" "源码位置"
+
+echo ""
+echo "[测试 40] print 的 \$寄存器 写法 / info registers"
+
+# `p $rax` 与 `p rax` 必须走同一条格式化路径，否则同一个寄存器会印出两种样子
+OUT=$(printf 'break globals_demo.c:22\nrun\ncontinue\np $rax\np rax\ninfo registers\nquit\n' \
+      | timeout 20 ./veridoc build-cmake/globals-test 2>&1)
+check "p 支持 \$ 前缀的寄存器" "$OUT" "\$rax = 0x"
+check "p rax 输出 hex 与十进制" "$OUT" "rax = 0x"
+check "info registers 输出寄存器表" "$OUT" "寄存器:"
+check "info registers 含 rip" "$OUT" "rip"
+
+echo ""
 echo "================================"
 echo "通过: $PASS, 失败: $FAIL"
 echo "================================"

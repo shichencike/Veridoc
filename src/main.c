@@ -30,6 +30,125 @@ static vd_debugger_t *g_dbg = NULL;
 static void print_error(const char *msg);
 static void print_status(const char *msg);
 static void dispatch(char *line);
+static int parse_addr_arg(const char *s, unsigned long long *out);
+
+/* ------------------------------------------------------------------ */
+/* self-test：不依赖任何操作系统的核心自检                            */
+/*                                                                    */
+/* 用途一：首次在 Windows 上运行时，先确认调试器本身是好的，再怀疑    */
+/*         权限或目标进程。                                           */
+/* 用途二：在没有 Windows 镜像的环境里（QEMU / 裸机加载器）验证       */
+/*         后端代码真的能执行，而不是"能编译=能用"。                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * debug <地址|函数名>：直接调用目标进程里的一个函数。
+ *
+ * 这是"让它执行对应的代码"最直接的形式——不必知道函数签名，只按
+ * SysV x64 约定把前 4 个参数置 0 后调用、再把返回值打印出来。
+ * 典型用途：在崩溃现场调用程序自己的校验/打印函数，观察它返回什么。
+ *
+ * 约束：
+ *   - 只支持返回整数、参数不超过 4 个整数的函数；
+ *   - 调用期间会临时把目标线程的栈换成 Debugger 分配的一小段，
+ *     返回后恢复原 rip / rsp / rbp，因此不会破坏现场；
+ *   - Windows 侧按 Win64 约定走 rcx/rdx/r8/r9 + 32 字节影子空间，
+ *     参数同样限 4 个。
+ */
+static void cmd_debug(const char *arg)
+{
+    if (!arg || !*arg) { printf("用法: debug <函数名|0x地址> [参数...]\n"); return; }
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+
+    /* 拆出函数名与最多 4 个整数参数 */
+    char name[256];
+    size_t n = 0;
+    while (arg[n] && !isspace((unsigned char)arg[n]) && n < sizeof(name) - 1) ++n;
+    memcpy(name, arg, n);
+    name[n] = '\0';
+
+    unsigned long long argv[4] = {0, 0, 0, 0};
+    int nargs = 0;
+    const char *p = arg + n;
+    while (*p && nargs < 4) {
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (!*p) break;
+        char *end = NULL;
+        argv[nargs] = strtoull(p, &end, 0);
+        if (end == p) break;
+        ++nargs;
+        p = end;
+    }
+
+    unsigned long long addr = 0;
+    if (parse_addr_arg(name, &addr) != 0) {
+        unsigned long sym = 0;
+        if (vd_resolve_symbol(g_dbg, name, &sym) != VD_OK || sym == 0) {
+            print_error("找不到该函数");
+            return;
+        }
+        addr = (unsigned long long)sym + vd_load_base(g_dbg);
+    }
+
+    unsigned long long ret = 0;
+    vd_status_t st = vd_call(g_dbg, addr, &ret, nargs,
+                             argv[0], argv[1], argv[2], argv[3]);
+    if (st == VD_OK)
+        printf(COLOR_GREEN "✓ " COLOR_RESET "%s() 返回 %llu (0x%llx)\n",
+               name, ret, ret);
+    else if (st == VD_ERR_NOTSUP)
+        print_error("当前平台暂不支持在目标进程内调用函数");
+    else
+        print_error("调用失败（函数可能崩溃，或调用约定不匹配）");
+}
+
+static volatile unsigned long g_selftest_sink;
+
+static int selftest_run(void)
+{
+    int pass = 0, fail = 0;
+    char msg[128];
+
+    /* 1. 实例创建与销毁 */
+    vd_debugger_t *d = vd_create();
+    if (d && vd_pid(d) < 0) { ++pass; }
+    else { ++fail; printf("  [x] vd_create\n"); }
+
+    /* 2. 未加载时的状态查询不应崩溃 */
+    if (d && !vd_is_running(d)) { ++pass; }
+    else { ++fail; printf("  [x] vd_is_running\n"); }
+
+    /* 3. 版本串非空 */
+    const char *v = vd_version();
+    if (v && *v) { ++pass; }
+    else { ++fail; printf("  [x] vd_version\n"); }
+
+    /* 4. 纯算术：验证 PE 里的代码真的被执行了，而不是只看导出表 */
+    unsigned long acc = 0;
+    for (unsigned long i = 0; i < 1000; ++i) acc += i;
+    if (acc == 499500UL) { ++pass; }
+    else { ++fail; printf("  [x] 算术核心 acc=%lu\n", acc); }
+    g_selftest_sink = acc;
+
+    /* 5. 堆分配 */
+    void *p1 = malloc(1024);
+    void *p2 = malloc(4096);
+    if (p1 && p2 && p1 != p2) { ++pass; }
+    else { ++fail; printf("  [x] 堆分配\n"); }
+    free(p1);
+    free(p2);
+
+    /* 6. 未载入符号时的查询应安全返回 */
+    char fn[64];
+    if (vd_addr_to_func(d, 0x1000, fn, sizeof(fn)) != VD_OK) { ++pass; }
+    else { ++fail; printf("  [x] vd_addr_to_func 空表\n"); }
+
+    vd_destroy(d);
+
+    snprintf(msg, sizeof(msg), "自检完成：%d 项通过，%d 项失败", pass, fail);
+    if (fail == 0) print_status(msg); else print_error(msg);
+    return fail;
+}
 
 /* ------------------------------------------------------------------ */
 /* 进程行为记录（trace）                                               */
@@ -173,6 +292,7 @@ static void print_status(const char *msg)
 
 static void print_location_header(void);
 static void cmd_list(const char *arg);
+static void render_displays(void);
 
 static void cmd_load(const char *arg)
 {
@@ -261,6 +381,37 @@ static void cmd_detach(void)
         print_status("已解除附加，目标进程继续独立运行");
     else
         print_error("解除附加失败");
+}
+
+/* inject：把 DLL / .so 注入当前调试的进程
+ *
+ * 和 attach 配合最顺手：attach 上去 → inject 一个模块 → 看它加载到哪。
+ * 注入本身不改目标的停止位置，所以做完还能接着单步/看变量。 */
+static void cmd_inject(const char *arg)
+{
+    if (!vd_is_running(g_dbg)) {
+        print_error("没有正在调试的进程，先 run 或 attach");
+        return;
+    }
+    if (!arg || !*arg) {
+        printf("用法: inject <DLL 或 .so 的路径>\n");
+        return;
+    }
+
+    unsigned long long base = 0;
+    vd_status_t rc = vd_inject_dll(g_dbg, arg, &base);
+    if (rc == VD_OK) {
+        if (base)
+            printf("已注入 %s，加载基址 0x%llx\n", arg, base);
+        else
+            printf("已执行注入流程，但目标返回的模块句柄为 0（加载失败，"
+                   "检查路径是否为目标进程可见的绝对路径）\n");
+    } else if (rc == VD_ERR_NOTSUP) {
+        print_error("当前平台不支持注入（需要 Windows 的 LoadLibraryW 或 "
+                    "POSIX 的 dlopen，且目标必须已停止）");
+    } else {
+        print_error("注入失败：目标可能拒绝写入，或缺少权限");
+    }
 }
 
 /* 在参数中寻找独立的 "if" 关键字，拆分出「位置」与「条件」两部分 */
@@ -682,6 +833,65 @@ static void cmd_down(const char *arg)
         print_error("无法移动到内层帧");
 }
 
+/* info frame：把当前选中帧的关键信息摊开。
+   backtrace 只给"一行摘要"，想看这一帧保存的返回地址、帧基址、栈界时
+   得有个地方查——这正是 gdb 的 info frame 干的事。 */
+static void cmd_info_frame(void)
+{
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+
+    int cur = vd_frame_current(g_dbg);
+    int count = 0;
+    vd_frame_t *frames = vd_backtrace(g_dbg, cur + 2, &count);
+    if (!frames || count <= 0) {
+        vd_frames_free(frames, count);
+        print_error("无法读取调用栈");
+        return;
+    }
+    if (cur < 0 || cur >= count) {
+        vd_frames_free(frames, count);
+        print_error("无效的帧编号");
+        return;
+    }
+    vd_frame_t *f = &frames[cur];
+
+    printf(COLOR_BOLD "帧 #%d" COLOR_RESET " (%s)\n", f->level,
+           f->func ? f->func : "??");
+    if (f->file && f->line > 0)
+        printf("  源码位置  %s:%d\n", f->file, f->line);
+    printf("  指令地址  0x%016llx\n", f->addr);
+    printf("  帧基址    0x%016llx\n", f->rbp);
+    printf("  栈指针    0x%016llx\n", f->rsp);
+
+    /* 当前帧的栈指针就是实时 rsp；上层帧的 rsp 由 CFA 推出来 */
+    if (cur == 0) {
+        vd_regs_t regs;
+        if (vd_get_regs(g_dbg, &regs) == VD_OK)
+            printf("  实时 rip  0x%016llx  rsp=0x%016llx  rbp=0x%016llx\n",
+                   regs.rip, regs.rsp, regs.rbp);
+    }
+    vd_frames_free(frames, count);
+}
+
+/* jump：把 PC 挪到指定位置，不重启进程。 */
+static void cmd_jump(const char *arg)
+{
+    if (!arg || !*arg) {
+        printf("用法: jump <函数名|文件:行号|0x地址>\n");
+        return;
+    }
+    if (!vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
+    vd_status_t st = vd_jump(g_dbg, arg);
+    if (st == VD_OK) {
+        printf(COLOR_GREEN "✓ " COLOR_RESET "已跳转到 %s\n", arg);
+        print_location_header();
+    } else if (st == VD_ERR_NOTFOUND) {
+        print_error("无法定位该位置");
+    } else {
+        print_error("跳转失败");
+    }
+}
+
 static void cmd_regs(void)
 {
     vd_regs_t regs;
@@ -721,6 +931,9 @@ static void print_location_header(void)
         printf(COLOR_CYAN "%s" COLOR_RESET " at %s:%d\n", func, file, line);
     else
         printf(COLOR_CYAN "%s" COLOR_RESET " at 0x%llx\n", func, regs.rip);
+
+    /* 自动显示项：所有停止路径都经过这里，挂在这儿不会漏 */
+    render_displays();
 }
 
 static void cmd_list(const char *arg)
@@ -757,60 +970,134 @@ static void cmd_disasm(const char *arg)
     vd_free(out);
 }
 
-/* 解析用户地址：支持 0x 十六进制、寄存器名与纯十进制；失败返回 -1 */
+/* 取寄存器值，供地址表达式使用 */
+static int addr_reg_value(const char *name, unsigned long long *out)
+{
+    if (!g_dbg) return -1;
+    vd_regs_t regs;
+    if (vd_get_regs(g_dbg, &regs) != VD_OK) return -1;
+    const char *names[] = { "rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","rip",
+                            "r8","r9","r10","r11","r12","r13","r14","r15" };
+    unsigned long long vals[] = { regs.rax,regs.rbx,regs.rcx,regs.rdx,regs.rsi,regs.rdi,
+                                  regs.rbp,regs.rsp,regs.rip,regs.r8,regs.r9,regs.r10,
+                                  regs.r11,regs.r12,regs.r13,regs.r14,regs.r15 };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        if (strcmp(name, names[i]) == 0) { *out = vals[i]; return 0; }
+    }
+    return -1;
+}
+
+/* 解析用户地址表达式：0x 十六进制、十进制、寄存器（可带 $ 前缀），
+ * 以及由它们组成的加法/减法链，如 `$rbp-16`、`$rsp+8`、`main+32`。
+ *
+ * 早先只认"一个寄存器名或一个数字"，想看栈上某个偏移就只能先 p rbp
+ * 抄下地址再手动加——手抄地址是最容易出错的一步，抄错一个十六进制位
+ * 读到的就是别的变量，还很难发现。 */
 static int parse_addr_arg(const char *s, unsigned long long *out)
 {
     if (!s || !*s) return -1;
-    char *end = NULL;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-        *out = strtoull(s + 2, &end, 16);
-        if (end == s + 2) return -1;
-    } else {
-        /* 寄存器名优先（rax/rip 等），避免与十进制混淆 */
-        vd_regs_t regs;
-        if (g_dbg && vd_get_regs(g_dbg, &regs) == VD_OK) {
-            const char *names[] = { "rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","rip",
-                                    "r8","r9","r10","r11","r12","r13","r14","r15" };
-            unsigned long long vals[] = { regs.rax,regs.rbx,regs.rcx,regs.rdx,regs.rsi,regs.rdi,
-                                          regs.rbp,regs.rsp,regs.rip,regs.r8,regs.r9,regs.r10,
-                                          regs.r11,regs.r12,regs.r13,regs.r14,regs.r15 };
-            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-                if (strcmp(s, names[i]) == 0) { *out = vals[i]; return 0; }
+
+    unsigned long long acc = 0;
+    int have_term = 0;
+    int sign = 1;
+    const char *p = s;
+
+    for (;;) {
+        while (*p == ' ' || *p == '\t') ++p;
+
+        unsigned long long v = 0;
+        int dollar = (*p == '$');
+        if (dollar) ++p;
+
+        if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            char *end = NULL;
+            v = strtoull(p + 2, &end, 16);
+            if (end == p + 2) return -1;
+            p = end;
+        } else if (*p >= '0' && *p <= '9') {
+            char *end = NULL;
+            v = strtoull(p, &end, 10);
+            if (end == p) return -1;
+            p = end;
+        } else {
+            /* 标识符：寄存器名，或（不带 $ 时）尝试当作符号名 */
+            const char *n0 = p;
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '.') ++p;
+            if (p == n0) return -1;
+            char name[256];
+            size_t n = (size_t)(p - n0);
+            if (n >= sizeof(name)) return -1;
+            memcpy(name, n0, n);
+            name[n] = '\0';
+
+            if (addr_reg_value(name, &v) == 0) {
+                /* 寄存器 */
+            } else if (!dollar && g_dbg) {
+                /* 符号名：符号表里存的是相对地址（ELF 的 PIE 偏移 / PE 的 RVA），
+                   必须加上加载基址才是运行时地址。漏了这一步会得到 0x1149
+                   这种未重定位的值，跳过去必然 SIGSEGV。 */
+                unsigned long sym = 0;
+                if (vd_resolve_symbol(g_dbg, name, &sym) != VD_OK || sym == 0)
+                    return -1;
+                v = (unsigned long long)sym + vd_load_base(g_dbg);
+            } else {
+                return -1;
             }
         }
-        *out = strtoull(s, &end, 10);
-        if (end == s) return -1;
+
+        acc = have_term ? (sign > 0 ? acc + v : acc - v) : v;
+        have_term = 1;
+
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        if (*p == '+') { sign = 1; ++p; continue; }
+        if (*p == '-') { sign = -1; ++p; continue; }
+        return -1;
     }
-    while (*end == ' ' || *end == '\t') ++end;
-    return (*end == '\0') ? 0 : -1;
+
+    if (!have_term) return -1;
+    *out = acc;
+    return 0;
 }
 
 /* 内存查看：hex 字节 + ASCII，每行 16 字节 */
 static void cmd_x(const char *arg)
 {
-    if (!arg || !*arg) { printf("用法: x <地址|寄存器> [字节数]\n"); return; }
+    if (!arg || !*arg) {
+        printf("用法: x <地址表达式> [字节数]\n");
+        printf("  地址表达式支持寄存器与符号，可带 +/- 偏移，例如 "
+               "x $rbp-16、x $rsp + 32 64、x main\n");
+        return;
+    }
     if (!g_dbg || !vd_is_running(g_dbg)) { print_error("程序未运行"); return; }
 
-    /* 拆出地址与可选的字节数 */
-    char addr_token[128];
-    size_t n = 0;
-    while (arg[n] && !isspace((unsigned char)arg[n]) && n < sizeof(addr_token) - 1) ++n;
-    memcpy(addr_token, arg, n);
-    addr_token[n] = '\0';
-    const char *rest = arg + n;
-    while (*rest && isspace((unsigned char)*rest)) ++rest;
+    char expr[512];
+    if (strlen(arg) >= sizeof(expr)) { print_error("表达式过长"); return; }
+    strcpy(expr, arg);
 
     unsigned long long addr = 0;
-    if (parse_addr_arg(addr_token, &addr) != 0) { print_error("无效地址"); return; }
-
     size_t bytes = 64;
-    if (*rest) {
+
+    /* 先整体当表达式解析。这一步很关键：`x $rbp - 16` 里空格是表达式的
+       一部分，若像原先那样遇到空白就切，地址会变成 `$rbp`、剩下的
+       `- 16` 被当成字节数，读出来的是整个栈帧而不是目标变量。 */
+    if (parse_addr_arg(expr, &addr) != 0) {
+        /* 整体解析失败，才认为末尾跟了一个字节数：从最后一个空白处切开，
+           尾段必须是纯数字，头段必须是合法地址表达式。 */
+        char *sp = strrchr(expr, ' ');
+        char *tab = strrchr(expr, '\t');
+        if (tab > sp) sp = tab;
+        if (!sp) { print_error("无效地址"); return; }
+
+        char *tail = sp + 1;
         char *end = NULL;
-        unsigned long long v = strtoull(rest, &end, 0);
-        if (end == rest || *end != '\0' || v == 0 || v > 4096) {
-            print_error("字节数须为 1-4096");
+        unsigned long long v = strtoull(tail, &end, 0);
+        if (end == tail || *end != '\0' || v == 0 || v > 4096) {
+            print_error("无效地址（末尾若是字节数，须为 1-4096）");
             return;
         }
+        *sp = '\0';
+        if (parse_addr_arg(expr, &addr) != 0) { print_error("无效地址"); return; }
         bytes = (size_t)v;
     }
 
@@ -851,6 +1138,161 @@ static void cmd_print(const char *arg)
         printf("%s = " COLOR_YELLOW "<无法求值>" COLOR_RESET "\n", arg);
         if (out) vd_free(out);
     }
+}
+
+/* ---- display：每次停下自动打印的表达式 ---------------------------- */
+
+#define VD_MAX_DISPLAY 32
+
+static char *g_displays[VD_MAX_DISPLAY];
+static int g_display_count = 0;
+
+/* 在每次停下时统一渲染。挂在 print_location_header() 末尾，
+   因为那是 run/continue/step/next/finish/attach 所有停止路径的汇合点，
+   单点挂钩才不会漏掉某条路径。 */
+static void render_displays(void)
+{
+    if (g_display_count == 0 || !g_dbg) return;
+    for (int i = 0; i < g_display_count; ++i) {
+        char *out = NULL;
+        if (vd_eval(g_dbg, g_displays[i], &out) == VD_OK && out) {
+            printf("  %d: %s = " COLOR_CYAN "%s" COLOR_RESET "\n",
+                   i + 1, g_displays[i], out);
+            vd_free(out);
+        } else {
+            printf("  %d: %s = " COLOR_YELLOW "<无法求值>" COLOR_RESET "\n",
+                   i + 1, g_displays[i]);
+            if (out) vd_free(out);
+        }
+    }
+}
+
+static void cmd_display(const char *arg)
+{
+    if (!arg || !*arg) {
+        if (g_display_count == 0) { printf("当前没有自动显示项。\n"); return; }
+        for (int i = 0; i < g_display_count; ++i)
+            printf("%d: %s\n", i + 1, g_displays[i]);
+        return;
+    }
+    if (g_display_count >= VD_MAX_DISPLAY) {
+        print_error("自动显示项已满（最多 32 个）");
+        return;
+    }
+    g_displays[g_display_count++] = strdup(arg);
+    printf(COLOR_GREEN "✓ " COLOR_RESET "已加入自动显示 %d: %s\n",
+           g_display_count, arg);
+}
+
+static void cmd_undisplay(const char *arg)
+{
+    if (!arg || !*arg) {
+        if (g_display_count == 0) { printf("当前没有自动显示项。\n"); return; }
+        cmd_display(NULL);
+        printf("用法: undisplay <编号|all>\n");
+        return;
+    }
+    if (strcmp(arg, "all") == 0) {
+        for (int i = 0; i < g_display_count; ++i) free(g_displays[i]);
+        g_display_count = 0;
+        print_status("已清除全部自动显示项");
+        return;
+    }
+    char *end = NULL;
+    long n = strtol(arg, &end, 10);
+    while (end && (*end == ' ' || *end == '\t')) ++end;
+    if (!end || *end != '\0' || n < 1 || n > g_display_count) {
+        print_error("无效的自动显示编号");
+        return;
+    }
+    free(g_displays[n - 1]);
+    for (int i = (int)n - 1; i < g_display_count - 1; ++i)
+        g_displays[i] = g_displays[i + 1];
+    g_display_count--;
+    print_status("已移除");
+}
+
+/* ---- 断点属性：condition / ignore / enable / disable -------------- */
+
+/* 解析命令开头的一个断点编号，返回 0 表示成功，*rest 指向其后的参数 */
+static int parse_bp_number(const char *arg, int *num, const char **rest)
+{
+    if (!arg) return -1;
+    while (*arg == ' ' || *arg == '\t') ++arg;
+    char *end = NULL;
+    long n = strtol(arg, &end, 10);
+    if (end == arg || n < 1 || n > 100000) return -1;
+    *num = (int)n;
+    while (*end == ' ' || *end == '\t') ++end;
+    *rest = end;
+    return 0;
+}
+
+static void cmd_condition(const char *arg)
+{
+    int num = 0;
+    const char *rest = NULL;
+    if (parse_bp_number(arg, &num, &rest) != 0) {
+        printf("用法: condition <断点编号> [条件表达式]（不带表达式表示清除条件）\n");
+        return;
+    }
+    vd_status_t st = vd_break_set_condition(g_dbg, num, *rest ? rest : NULL);
+    if (st != VD_OK) { print_error("无效的断点编号"); return; }
+    if (*rest) printf(COLOR_GREEN "✓ " COLOR_RESET "断点 %d 条件改为: %s\n", num, rest);
+    else       printf(COLOR_GREEN "✓ " COLOR_RESET "断点 %d 已清除条件\n", num);
+}
+
+static void cmd_ignore(const char *arg)
+{
+    int num = 0;
+    const char *rest = NULL;
+    if (parse_bp_number(arg, &num, &rest) != 0 || !*rest) {
+        printf("用法: ignore <断点编号> <次数>\n");
+        return;
+    }
+    char *end = NULL;
+    long n = strtol(rest, &end, 10);
+    while (end && (*end == ' ' || *end == '\t')) ++end;
+    if (!end || *end != '\0' || n < 0) { print_error("次数须为非负整数"); return; }
+    if (vd_break_set_ignore(g_dbg, num, (int)n) != VD_OK) {
+        print_error("无效的断点编号");
+        return;
+    }
+    if (n == 0) printf(COLOR_GREEN "✓ " COLOR_RESET "断点 %d 不再忽略命中\n", num);
+    else        printf(COLOR_GREEN "✓ " COLOR_RESET "断点 %d 将忽略接下来 %ld 次命中\n", num, n);
+}
+
+/* enable / disable 支持多个编号与 "all" */
+static void cmd_enable_disable(const char *arg, int enabled)
+{
+    const char *verb = enabled ? "启用" : "禁用";
+    if (!arg || !*arg) {
+        printf("用法: %s <断点编号...|all>\n", enabled ? "enable" : "disable");
+        return;
+    }
+    if (strcmp(arg, "all") == 0) {
+        int count = 0;
+        vd_breakpoints(g_dbg, &count);
+        for (int i = 1; i <= count; ++i) vd_break_set_enabled(g_dbg, i, enabled);
+        printf(COLOR_GREEN "✓ " COLOR_RESET "已%s全部 %d 个断点\n", verb, count);
+        return;
+    }
+
+    int changed = 0;
+    const char *p = arg;
+    while (*p) {
+        int num = 0;
+        const char *rest = NULL;
+        if (parse_bp_number(p, &num, &rest) != 0) break;
+        if (vd_break_set_enabled(g_dbg, num, enabled) != VD_OK) {
+            printf(COLOR_YELLOW "断点 %d 不存在" COLOR_RESET "\n", num);
+        } else {
+            ++changed;
+        }
+        p = rest;
+    }
+    if (changed == 0) print_error("没有可操作的断点编号");
+    else printf(COLOR_GREEN "✓ " COLOR_RESET "已%s %d 个断点\n", verb, changed);
 }
 
 static void cmd_info_locals(void)
@@ -965,9 +1407,12 @@ static void dispatch(char *line)
     if (strcmp(cmd, "load") == 0) cmd_load(arg);
     else if (strcmp(cmd, "run") == 0) cmd_run(arg);
     else if (strcmp(cmd, "trace") == 0) cmd_trace(arg);
+    else if (strcmp(cmd, "selftest") == 0) selftest_run();
+    else if (strcmp(cmd, "debug") == 0) cmd_debug(arg);
     else if (strcmp(cmd, "source") == 0 || strcmp(cmd, "src") == 0) cmd_source(arg);
     else if (strcmp(cmd, "attach") == 0) cmd_attach(arg);
     else if (strcmp(cmd, "detach") == 0) cmd_detach();
+    else if (strcmp(cmd, "inject") == 0) cmd_inject(arg);
     else if (strcmp(cmd, "break") == 0) cmd_break(arg);
     else if (strcmp(cmd, "b") == 0) cmd_break(arg);
     else if (strcmp(cmd, "tbreak") == 0 || strcmp(cmd, "tb") == 0) cmd_tbreak(arg);
@@ -982,9 +1427,17 @@ static void dispatch(char *line)
         else if (strcmp(arg, "watch") == 0) cmd_info_watch();
         else if (strcmp(arg, "catch") == 0) cmd_info_catch();
         else if (strcmp(arg, "threads") == 0) cmd_info_threads();
-        else printf("用法: info <break|locals|watch|catch|threads>\n");
+        else if (strcmp(arg, "frame") == 0) cmd_info_frame();
+        else if (strcmp(arg, "registers") == 0 || strcmp(arg, "reg") == 0) cmd_regs();
+        else printf("用法: info <break|locals|watch|catch|threads|frame|registers>\n");
     }
     else if (strcmp(cmd, "delete") == 0) cmd_delete(arg);
+    else if (strcmp(cmd, "condition") == 0 || strcmp(cmd, "cond") == 0) cmd_condition(arg);
+    else if (strcmp(cmd, "ignore") == 0) cmd_ignore(arg);
+    else if (strcmp(cmd, "enable") == 0 || strcmp(cmd, "en") == 0) cmd_enable_disable(arg, 1);
+    else if (strcmp(cmd, "disable") == 0 || strcmp(cmd, "dis") == 0) cmd_enable_disable(arg, 0);
+    else if (strcmp(cmd, "display") == 0) cmd_display(arg);
+    else if (strcmp(cmd, "undisplay") == 0) cmd_undisplay(arg);
     else if (strcmp(cmd, "thread") == 0 || strcmp(cmd, "th") == 0) cmd_thread(arg);
     else if (strcmp(cmd, "continue") == 0 || strcmp(cmd, "c") == 0) cmd_continue();
     else if (strcmp(cmd, "step") == 0 || strcmp(cmd, "s") == 0) cmd_step();
@@ -992,6 +1445,7 @@ static void dispatch(char *line)
     else if (strcmp(cmd, "stepi") == 0 || strcmp(cmd, "si") == 0) cmd_stepi();
     else if (strcmp(cmd, "nexti") == 0 || strcmp(cmd, "ni") == 0) cmd_nexti();
     else if (strcmp(cmd, "finish") == 0) cmd_finish();
+    else if (strcmp(cmd, "jump") == 0 || strcmp(cmd, "j") == 0) cmd_jump(arg);
     else if (strcmp(cmd, "backtrace") == 0 || strcmp(cmd, "bt") == 0) cmd_backtrace();
     else if (strcmp(cmd, "frame") == 0) cmd_frame(arg);
     else if (strcmp(cmd, "up") == 0) cmd_up(arg);

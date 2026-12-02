@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------
-  # Linux 完整版：DWARF + Capstone + readline，并跑 23 项端到端测试
+  # Linux 完整版：DWARF + Capstone + readline，并跑 209 项端到端测试
   # ---------------------------------------------------------------
   linux-full:
     name: Linux 完整版 + 端到端测试

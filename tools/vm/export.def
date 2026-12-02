@@ -1,0 +1,5 @@
+LIBRARY veridoc
+EXPORTS
+    vd_version
+    vd_create
+    vd_now_us

@@ -694,6 +694,57 @@ static void resolve_type(Dwarf_Debug dw, Dwarf_Attribute attr,
     }
 }
 
+/* 收集一个全局/静态变量的描述。
+ *
+ * 与局部变量走同一套 DWARF 解码（类型、location 表达式），
+ * 区别只在作用域：全局变量没有 low_pc/high_pc 限制，
+ * 任何断点处都应该可见，所以 scope 直接给满。 */
+static void collect_one_global(Dwarf_Debug dw, Dwarf_Die die, var_vec_t *vec)
+{
+    Dwarf_Error err = 0;
+
+    char *name = NULL;
+    Dwarf_Attribute na = 0;
+    if (dwarf_attr(die, DW_AT_name, &na, &err) == DW_DLV_OK)
+        dwarf_formstring(na, &name, &err);
+    if (!name) return;                      /* 匿名变量跳过 */
+
+    vd_var_desc_t var;
+    memset(&var, 0, sizeof(var));
+    var.name = vd_xstrdup(name);
+    var.is_param = 0;
+    var.scope_low = 0;
+    var.scope_high = (unsigned long)-1;
+
+    Dwarf_Attribute type_attr = 0;
+    if (dwarf_attr(die, DW_AT_type, &type_attr, &err) == DW_DLV_OK)
+        resolve_type(dw, type_attr, &var.encoding, &var.byte_size, &var.type, 0);
+    if (!var.byte_size) var.byte_size = 8;
+
+    Dwarf_Attribute loc_attr = 0;
+    if (dwarf_attr(die, DW_AT_location, &loc_attr, &err) == DW_DLV_OK) {
+        Dwarf_Block *blk = 0;
+        if (dwarf_formblock(loc_attr, &blk, &err) == DW_DLV_OK && blk) {
+            var.ops = decode_expr((const unsigned char *)blk->bl_data,
+                                  (size_t)blk->bl_len, &var.op_count);
+        } else {
+            Dwarf_Locdesc **ll = 0;
+            Dwarf_Signed n = 0;
+            if (dwarf_loclist_n(loc_attr, &ll, &n, &err) == DW_DLV_OK)
+                var.ops = decode_loclist(ll, n, &var.op_count);
+        }
+    }
+
+    if (var.op_count > 0) {
+        var_push(vec, var);
+    } else {
+        /* 没有 location 的全局变量（只声明未定义、或 extern）跳过 */
+        free(var.name);
+        free(var.ops);
+        vd_type_free(var.type);
+    }
+}
+
 /* ---------- 递归遍历 DIE 收集变量 ---------- */
 static void collect_vars(Dwarf_Debug dw, Dwarf_Die parent, var_vec_t *vec,
                          unsigned long scope_low, unsigned long scope_high)
@@ -919,6 +970,7 @@ int vd_vars_load(vd_debugger_t *dbg)
 
     func_vec_t fvec = {0};
     cfi_vec_t cvec = {0};
+    var_vec_t  gvec = {0};      /* 各 CU 的全局变量汇总 */
     Dwarf_Unsigned next_cu = 0;
 
     while (dwarf_next_cu_header_b(dw, NULL, NULL, NULL, NULL, NULL, NULL,
@@ -931,8 +983,16 @@ int vd_vars_load(vd_debugger_t *dbg)
             do {
                 Dwarf_Half tag = 0;
                 dwarf_tag(child, &tag, &err);
-                if (tag == DW_TAG_subprogram)
+                if (tag == DW_TAG_subprogram) {
                     process_subprogram(dw, child, &fvec);
+                } else if (tag == DW_TAG_variable) {
+                    /* 编译单元顶层的 DW_TAG_variable 就是全局/文件静态变量。
+                       ELF 侧这些多半也在符号表里，但 PE（MinGW）编译出的
+                       全局变量是静态符号，根本不进 COFF 符号表——只有 DWARF
+                       里才有。所以这里统一收一份，Windows 上 p/set 全局变量
+                       才可能有值。 */
+                    collect_one_global(dw, child, &gvec);
+                }
 
                 Dwarf_Die next = 0;
                 if (dwarf_siblingof(dw, child, &next, &err) != DW_DLV_OK) break;
@@ -945,6 +1005,21 @@ int vd_vars_load(vd_debugger_t *dbg)
 
     load_cfi(dw, &cvec);
     dwarf_finish(dw, &err);
+
+    /* 全局变量挂成一个名为 <globals> 的伪函数条目。
+       求值路径那边只要"按名字找到变量描述"，不关心它挂在哪个函数下，
+       所以这样挂上去 p/set 全局变量就能工作，也不需要改公共层。 */
+    if (gvec.count > 0) {
+        vd_func_desc_t g;
+        memset(&g, 0, sizeof(g));
+        g.name = vd_xstrdup("<globals>");
+        g.low = 0;
+        /* 作用域覆盖整个地址空间：全局变量在任何断点处都可见 */
+        g.high = (unsigned long)-1;
+        g.vars = gvec.v;
+        g.var_count = gvec.count;
+        func_push(&fvec, g);
+    }
 
     dbg->funcs = fvec.v;
     dbg->func_count = fvec.count;
