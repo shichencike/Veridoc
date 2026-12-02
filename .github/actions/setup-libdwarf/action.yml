@@ -22,6 +22,12 @@ runs:
           git clone --quiet --depth 1 --branch 20210528 \
             https://github.com/davea42/libdwarf-code.git "$RUNNER_TEMP/libdwarf-code"
           cd "$RUNNER_TEMP/libdwarf-code"
+          # 源码包自带的 configure 由 automake 1.16 生成，其 missing 脚本会
+          # 硬找 aclocal-1.16。新版 runner（Ubuntu 26.04+）的 automake 已无
+          # 该版本可执行文件，导致 make 报 "aclocal-1.16: command not found"。
+          # 用系统当前工具链重新生成 autotools 文件，让 missing/aclocal 版本
+          # 与 runner 一致。本地已用相同流程验证可完整 configure + make。
+          autoreconf -fi >/dev/null
           ./configure --prefix="$PREFIX" >/dev/null
           make -j4 >/dev/null
           make install >/dev/null
